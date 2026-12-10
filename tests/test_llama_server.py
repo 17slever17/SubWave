@@ -377,6 +377,96 @@ class TranslatorBackendTests(unittest.TestCase):
             self.assertEqual(kwargs["request_timeout_s"], 31.0)
             server_class.return_value.create_chat_completion.assert_not_called()
 
+    def test_cuda_mtp_warms_before_ready_and_closes(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            bin_dir = Path(temporary_dir)
+            server_path = bin_dir / "llama-server.exe"
+            server_path.touch()
+            (bin_dir / "runtime-backend.txt").write_text("cuda", encoding="ascii")
+            (bin_dir / "ggml-cuda.dll").touch()
+            model_path = bin_dir / "model.gguf"
+            model_path.touch()
+            draft_path = bin_dir / "draft.gguf"
+            draft_path.touch()
+
+            with (
+                mock.patch("services.llm.translator.NativeLlamaServer") as server_class,
+                mock.patch("services.llm.translator.should_use_translation_mtp", return_value=True),
+                mock.patch("services.llm.translator.translation_mtp_path", return_value=draft_path),
+                self.assertLogs("services.llm.translator", level="INFO") as logs,
+            ):
+                server_class.resolve_server_path.return_value = server_path
+
+                def complete_warmup(**kwargs):
+                    self.assertFalse(any("Translator model loaded" in line for line in logs.output))
+                    self.assertEqual(kwargs["timeout"], 180.0)
+                    self.assertEqual(kwargs["max_tokens"], 8)
+                    return {"choices": [{"message": {"content": "warmup"}}]}
+
+                server_class.return_value.create_chat_completion.side_effect = complete_warmup
+                translator = LLMTranslator(self._create_config(server_path, model_path))
+
+            self.assertEqual(server_class.call_args.kwargs["mtp_model_path"], str(draft_path))
+            call = server_class.return_value.create_chat_completion.call_args
+            self.assertEqual(call.kwargs["messages"], translator._build_messages("これは翻訳ランタイムの初期化確認です。"))
+            self.assertEqual(server_class.return_value.create_chat_completion.call_count, 1)
+            translator.close()
+            server_class.return_value.close.assert_called_once_with()
+
+    def test_cuda_mtp_warmup_failure_closes_and_disables_even_if_close_fails(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            bin_dir = Path(temporary_dir)
+            server_path = bin_dir / "llama-server.exe"
+            server_path.touch()
+            (bin_dir / "runtime-backend.txt").write_text("cuda", encoding="ascii")
+            (bin_dir / "ggml-cuda.dll").touch()
+            model_path = bin_dir / "model.gguf"
+            model_path.touch()
+            draft_path = bin_dir / "draft.gguf"
+            draft_path.touch()
+
+            with (
+                mock.patch("services.llm.translator.NativeLlamaServer") as server_class,
+                mock.patch("services.llm.translator.should_use_translation_mtp", return_value=True),
+                mock.patch("services.llm.translator.translation_mtp_path", return_value=draft_path),
+                self.assertLogs("services.llm.translator", level="WARNING") as logs,
+            ):
+                server_class.resolve_server_path.return_value = server_path
+                server = server_class.return_value
+                server.create_chat_completion.side_effect = TimeoutError("actual timeout")
+                server.close.side_effect = RuntimeError("close failed")
+                translator = LLMTranslator(self._create_config(server_path, model_path))
+
+            self.assertIsNone(translator.llm)
+            server.close.assert_called_once_with()
+            self.assertTrue(any("CUDA translator warmup failed" in line and "actual timeout" in line for line in logs.output))
+            self.assertTrue(any("close failed" in line for line in logs.output))
+            translator.close()
+
+    def test_cuda_cpu_device_skips_warmup_even_with_draft(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            bin_dir = Path(temporary_dir)
+            server_path = bin_dir / "llama-server.exe"
+            server_path.touch()
+            (bin_dir / "runtime-backend.txt").write_text("cuda", encoding="ascii")
+            (bin_dir / "ggml-cuda.dll").touch()
+            model_path = bin_dir / "model.gguf"
+            model_path.touch()
+            draft_path = bin_dir / "draft.gguf"
+            draft_path.touch()
+            config = self._create_config(server_path, model_path)
+            config["device"] = "cpu"
+
+            with (
+                mock.patch("services.llm.translator.NativeLlamaServer") as server_class,
+                mock.patch("services.llm.translator.should_use_translation_mtp", return_value=True),
+                mock.patch("services.llm.translator.translation_mtp_path", return_value=draft_path),
+            ):
+                server_class.resolve_server_path.return_value = server_path
+                LLMTranslator(config)
+
+            server_class.return_value.create_chat_completion.assert_not_called()
+
     def test_cuda_runtime_skips_vulkan_warmup(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
             bin_dir = Path(temporary_dir)

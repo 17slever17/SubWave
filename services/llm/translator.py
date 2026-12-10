@@ -139,20 +139,28 @@ class LLMTranslator:
             )
         try:
             self.llm = NativeLlamaServer(**server_kwargs)
-            if self.runtime_backend == "vulkan":
+            warmup_backend = (
+                "Vulkan" if self.runtime_backend == "vulkan" else
+                "CUDA" if self.runtime_backend == "cuda"
+                and self.device.strip().lower() in {"gpu", "cuda", "vulkan"}
+                and draft_path is not None else None
+            )
+            if warmup_backend:
                 try:
-                    self._warmup_vulkan_runtime()
+                    self._warmup_runtime(warmup_backend)
                 except Exception as exc:
                     self.logger.error(
-                        "Vulkan translator warmup failed; disabling the translator "
+                        "%s translator warmup failed; disabling the translator "
                         "to avoid a cold first subtitle: %s",
+                        warmup_backend,
                         exc,
                     )
                     try:
                         self.llm.close()
                     except Exception as close_exc:
                         self.logger.warning(
-                            "Could not stop llama-server after Vulkan warmup failure: %s",
+                            "Could not stop llama-server after %s warmup failure: %s",
+                            warmup_backend,
                             close_exc,
                         )
                     self.llm = None
@@ -179,7 +187,7 @@ class LLMTranslator:
             self.logger.error("Failed to load native llama-server translator model: %s", exc)
             self.llm = None
 
-    def _warmup_vulkan_runtime(self) -> None:
+    def _warmup_runtime(self, backend: str) -> None:
         synthetic_source = (
             "これは翻訳ランタイムの初期化確認です。"
             if self.source_language.strip().lower().startswith("ja")
@@ -187,7 +195,8 @@ class LLMTranslator:
         )
         started_at = time.monotonic()
         self.logger.info(
-            "Starting Vulkan translator warmup (timeout=%.0fs, max_tokens=%s).",
+            "Starting %s translator warmup (timeout=%.0fs, max_tokens=%s).",
+            backend,
             self._VULKAN_WARMUP_TIMEOUT_S,
             min(self._VULKAN_WARMUP_MAX_TOKENS, max(1, self.max_tokens)),
         )
@@ -216,7 +225,8 @@ class LLMTranslator:
         if not response.get("choices"):
             raise RuntimeError("llama-server returned no warmup completion")
         self.logger.info(
-            "Vulkan translator warmup completed in %.2fs.",
+            "%s translator warmup completed in %.2fs.",
+            backend,
             time.monotonic() - started_at,
         )
 
