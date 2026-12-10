@@ -11,8 +11,10 @@ from main import (
     SubtitleDisplayHistory,
     SubtitleDisplayManager,
     append_translation_log,
+    main,
     subtitle_display_duration,
 )
+from configs.settings import Config
 from services.browser.status import is_allowed_browser_origin
 from services.browser.overlay import OverlayMessage, SubtitleOverlay
 from services.stt.service import STTService, TranscriptionResult
@@ -37,6 +39,22 @@ def build_filter_service() -> STTService:
     service._last_utterance_normalized = ""
     service._consecutive_utterance_count = 0
     return service
+
+
+class TestRuntimeStartup(unittest.IsolatedAsyncioTestCase):
+    async def test_unavailable_translator_does_not_report_ready(self):
+        with (
+            mock.patch("main.load_config", return_value=Config()),
+            mock.patch("main.STTService") as stt,
+            mock.patch("main.RuntimeCommandListener"),
+            mock.patch("main.LLMTranslator", return_value=SimpleNamespace(llm=None)),
+            mock.patch("main.emit_runtime_event") as events,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Translation model is not ready"):
+                await main()
+
+        stt.return_value.close.assert_called_once_with()
+        self.assertNotIn(mock.call("initialization_ready"), events.call_args_list)
 
 
 class TestRuntimeCommandListener(unittest.TestCase):

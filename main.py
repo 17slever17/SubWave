@@ -370,6 +370,9 @@ async def main():
     emit_runtime_event("initializing_llm")
     logger.info("Initializing LLM Translator Service...")
     translator_service = LLMTranslator(config)
+    if translator_service.llm is None:
+        stt_service.close()
+        raise RuntimeError("Translation model is not ready; see the initialization logs.")
     overlay = None
     browser_bridge = None
     display_manager = None
