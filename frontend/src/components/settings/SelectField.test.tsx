@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import SelectField from './SelectField'
+import { LANGUAGE_OPTIONS } from './languages'
 
 describe('SelectField', () => {
   it('filters searchable options in the same field and commits selection', () => {
@@ -43,4 +44,33 @@ describe('SelectField', () => {
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
     expect(onChange).not.toHaveBeenCalled()
   })
+
+  it.each([
+    'Cantonese', 'Wu', 'Wuu', 'Min', 'Min Nan', 'Southern Min', 'Hokkien',
+    'Hakka', 'Gan', 'Xiang', 'Jin', 'yue', 'nan', 'hak', 'hsn', 'cjy', 'wuu',
+  ])(
+    'finds the existing Chinese option when searching for %s',
+    query => {
+      render(
+        <SelectField
+          label="Source language"
+          value="en"
+          options={LANGUAGE_OPTIONS}
+          searchable
+          onChange={vi.fn()}
+        />,
+      )
+
+      fireEvent.click(screen.getByRole('button', { name: 'Source language: English (en)' }))
+      fireEvent.change(screen.getByRole('textbox', { name: 'Source language search' }), {
+        target: { value: query },
+      })
+
+      expect(screen.getByRole('option', { name: 'Chinese (zh)' })).toBeInTheDocument()
+      expect(LANGUAGE_OPTIONS.filter(option => option.value === 'zh')).toHaveLength(1)
+      for (const code of ['nan', 'hak', 'hsn', 'cjy', 'wuu']) {
+        expect(LANGUAGE_OPTIONS.some(option => option.value === code)).toBe(false)
+      }
+    },
+  )
 })

@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "models": {
+    "native-parakeet-ultra-q8_0": {
+      "model_file": "native_asr/transcribe/parakeet-ultra-Q8_0.gguf",
+      "url": "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q8_0.gguf",
+      "revision": "a1539be1b849ea7463b88343e5277b373d0c4ea9",
+      "size_bytes": 740363168,
+      "sha256": "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59",
+      "license": "CC-BY-4.0",
+      "source": "Parakeet Ultra Q8_0, hosted by handy-computer"
+    },
+    "native-parakeet-unified-en-q8_0": {
+      "model_file": "native_asr/transcribe/parakeet-unified-en-0.6b-Q8_0.gguf",
+      "url": "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/843b1b175ace04f5a89d379c79e2518c0d065b25/parakeet-unified-en-0.6b-Q8_0.gguf",
+      "revision": "843b1b175ace04f5a89d379c79e2518c0d065b25",
+      "size_bytes": 731357568,
+      "sha256": "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
+      "license": "NVIDIA Open Model License",
+      "source": "NVIDIA Parakeet Unified EN 0.6B"
+    },
+    "native-fun-asr-nano-q8_0": {
+      "model_file": "native_asr/transcribe/Fun-ASR-Nano-2512-Q8_0.gguf",
+      "url": "https://huggingface.co/handy-computer/Fun-ASR-Nano-2512-gguf/resolve/b0637e253b8805ce23e7e815a6673bed7ed6914b/Fun-ASR-Nano-2512-Q8_0.gguf",
+      "revision": "b0637e253b8805ce23e7e815a6673bed7ed6914b",
+      "size_bytes": 891270912,
+      "sha256": "681caef6df15a2c0e153b40ca7fe4087fdf65751fa5e6fe605d8a75dff969e61",
+      "license": "FunASR Model Open Source License Agreement v1.1",
+      "source": "FunAudioLLM Fun-ASR-Nano-2512"
+    },
+    "native-sensevoice-small-q8_0": {
+      "model_file": "native_asr/transcribe/SenseVoiceSmall-Q8_0.gguf",
+      "url": "https://huggingface.co/handy-computer/SenseVoiceSmall-gguf/resolve/ff8f085a8fa2e5ccae0e849ef19ebc6dc18e608b/SenseVoiceSmall-Q8_0.gguf",
+      "revision": "ff8f085a8fa2e5ccae0e849ef19ebc6dc18e608b",
+      "size_bytes": 252684608,
+      "sha256": "6c759ee4c9748c9b3f7a5a60ca74f0f7e685fb9d45d1378fce7cfd62f59adf29",
+      "license": "FunASR model-license (MODEL_LICENSE)",
+      "source": "FunAudioLLM SenseVoice Small"
+    },
+    "native-granite-turboctc-q8_0": {
+      "model_file": "native_asr/transcribe/granite-speech-5.0-470m-turboctc-Q8_0.gguf",
+      "downloadable": true,
+      "url": "https://huggingface.co/17slever17/granite-speech-5.0-470m-turboctc-multilingual-GGUF/resolve/62f64d9d5ad35989b06caf199cafe7155944a22b/granite-speech-5.0-470m-turboctc-multilingual-Q8_0.gguf",
+      "revision": "62f64d9d5ad35989b06caf199cafe7155944a22b",
+      "size_bytes": 505663136,
+      "sha256": "f3efdc05b85b3a764bb5bb7022e69f61cafcecc11605c881c6396a6ed07ec91b",
+      "source": "IBM Granite Speech 5.0 470M TurboCTC multilingual GGUF"
+    }
+  }
+}

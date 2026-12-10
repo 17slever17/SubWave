@@ -35,6 +35,7 @@ describe('PromptSettingsPanel', () => {
         onReset={vi.fn()}
         onDelete={vi.fn()}
         capabilities={null}
+        modelPath="gemma.gguf"
       />,
     )
 
@@ -42,5 +43,15 @@ describe('PromptSettingsPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 
     await waitFor(() => expect(screen.getByText("No STT model supports 'xx'")).toBeInTheDocument())
+  })
+
+  it('uses standalone legacy gender and recognizes a custom Windows model path without capabilities', () => {
+    const state = structuredClone(prompts)
+    state.presets.custom_spanish.template = 'speaker gender: ignored; style: ignored.\n gender: female.\n STYLE: polite. Extra'
+    Object.assign(state.presets.custom_spanish, { plamo_style: null, plamo_gender: false })
+    render(<PromptSettingsPanel prompts={state} onChange={vi.fn()} onSave={vi.fn()} onReset={vi.fn()} onDelete={vi.fn()}
+      capabilities={null} modelPath={'C:\\custom\\translate-plamo-3-sub-0.8b-Q4_K_M.gguf'} />)
+    expect(screen.getByRole('button', { name: 'Speaker gender: Female' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Style: polite' })).toBeDisabled()
   })
 })

@@ -46,19 +46,13 @@ async function toggleCapture() {
       tabId: tab.id,
     });
   }
-  if (Number.isInteger(state?.captureTabId)) {
-    await chrome.runtime.sendMessage({
-      type: 'STOP_CAPTURE_REQUEST',
-      tabId: state.captureTabId,
-    });
-  }
-
   const streamId = await chrome.tabCapture.getMediaStreamId({
     targetTabId: tab.id,
   });
   return chrome.runtime.sendMessage({
     type: 'START_CAPTURE_WITH_STREAM',
     tabId: tab.id,
+    tabUrl: tab.url,
     streamId,
   });
 }

@@ -101,13 +101,12 @@ class NativeLlamaServerCommandTests(unittest.TestCase):
         self.assertEqual(config.mtp_model_path, "auto")
         self.assertEqual(config.mtp_n, 1)
 
-    def test_cpu_preset_uses_e2b_with_stable_mtp_depth(self):
+    def test_cpu_preset_uses_plamo_without_mtp(self):
         potato = next(preset for preset in PRESETS if preset["id"] == "potato")
         translation = potato["patch"]["translation"]
-        self.assertIn("E2B", translation["model_path"])
+        self.assertTrue(translation["model_path"].endswith("translate-plamo-3-sub-0.8b-Q4_K_M.gguf"))
         self.assertEqual(translation["device"], "cpu")
-        self.assertTrue(translation["mtp_enabled"])
-        self.assertEqual(translation["mtp_n"], 1)
+        self.assertFalse(translation["mtp_enabled"])
 
     def test_gpu_uses_full_target_and_draft_offload_with_stable_mtp_depth(self):
         command = NativeLlamaServer.build_command(

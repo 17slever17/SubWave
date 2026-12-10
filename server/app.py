@@ -85,8 +85,10 @@ def presets() -> Any:
 
 def _push_overlay_preview(config: dict[str, Any]) -> None:
     overlay = config.get("overlay", {})
-    host = str(overlay.get("browser_bridge_host", "127.0.0.1"))
-    port = int(overlay.get("browser_bridge_port", 8765))
+    host = runtime.browser_bridge_host
+    port = runtime.status().get("browser_bridge_port")
+    if port is None or host is None:
+        return
     payload = json.dumps(
         {
             "mode": overlay.get("mode", "browser"),
@@ -153,10 +155,12 @@ def get_status(request: Request) -> dict[str, Any]:
     }
 
 
-def _extension_health(host: str, port: int) -> tuple[bool, str]:
+def _extension_health(host: str, port: int | None) -> tuple[bool, str]:
     age = time.monotonic() - _extension_last_seen
     if _extension_last_seen > 0 and age <= _EXTENSION_HEARTBEAT_TTL_S:
         return True, "Browser extension connected"
+    if port is None:
+        return False, "Not detected; translator bridge is not running"
     try:
         status_request = urllib_request.Request(
             f"http://{host}:{port}/overlay_status",
@@ -313,7 +317,14 @@ async def reset_config_section(request: Request) -> dict[str, Any]:
 
 @app.get("/api/presets")
 def get_presets() -> dict[str, Any]:
-    return {"presets": presets().list_presets()}
+    definitions = presets()
+    config = config_service.read()
+    return {
+        "presets": [
+            definitions.resolve_preset(preset, config)
+            for preset in definitions.list_presets()
+        ]
+    }
 
 
 @app.post("/api/presets/apply")
@@ -323,6 +334,7 @@ async def apply_preset(request: Request) -> dict[str, Any]:
     preset = presets().get_preset(preset_id)
     if not preset:
         raise HTTPException(status_code=404, detail=f"Unknown preset: {preset_id}")
+    preset = preset_module.resolve_preset(preset, config_service.read())
     candidate = config_service.preview_patch(preset["patch"])
     try:
         _validate_active_runtime_config(candidate)
@@ -420,7 +432,11 @@ def get_models_status() -> dict[str, Any]:
     config = config_service.read()
     stt_config = config.get("stt", {})
     try:
-        spec = get_sherpa_model(str(stt_config.get("sherpa_model_id", "auto")), str(config.get("language", "en")))
+        spec = get_sherpa_model(
+            str(stt_config.get("sherpa_model_id", "auto")),
+            str(config.get("language", "en")),
+            provider=str(stt_config.get("sherpa_onnx_provider", "cpu")),
+        )
         stt_path = resolve_project_path(f"models/{spec.model_id}")
     except (ValueError, TypeError):
         stt_path = None
@@ -519,10 +535,22 @@ def health_check() -> dict[str, Any]:
     add("stt_model", bool(model_status["stt"]["exists"]), model_status["stt"]["path"])
     add("translation_model", bool(model_status["translation"]["exists"]), model_status["translation"]["path"])
     host = str(config.get("overlay", {}).get("browser_bridge_host", "127.0.0.1"))
-    port = int(config.get("overlay", {}).get("browser_bridge_port", 8765))
+    port = runtime.status().get("browser_bridge_port")
+    if port is not None and runtime.browser_bridge_host is not None:
+        host = runtime.browser_bridge_host
     extension_ok, extension_detail = _extension_health(host, port)
     add("browser_extension", extension_ok, extension_detail)
-    bridge_ok, bridge_detail = _browser_bridge_health(host, port)
+    if port is not None:
+        bridge_ok, bridge_detail = _browser_bridge_health(host, port)
+        if bridge_detail.endswith(" free"):
+            bridge_ok = False
+            bridge_detail = f"{host}:{port} reported bridge is not listening"
+    else:
+        configured_port = int(config.get("overlay", {}).get("browser_bridge_port", 8765))
+        bridge_ok, bridge_detail = _browser_bridge_health(host, configured_port)
+        if "occupied" in bridge_detail or "translator bridge active" in bridge_detail:
+            bridge_ok = True
+            bridge_detail = f"{host}:{configured_port} configured port occupied; automatic fallback on start"
     add("browser_bridge_port", bridge_ok, bridge_detail)
     return {"ok": all(item["ok"] for item in checks), "checks": checks}
 

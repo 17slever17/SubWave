@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import errno
 import logging
 import threading
 import time
@@ -19,6 +20,8 @@ ALLOWED_BROWSER_HOSTS = {
     "youtu.be",
     "twitch.tv",
     "www.twitch.tv",
+    "live.bilibili.com",
+    "www.bilibili.com",
 }
 
 
@@ -31,6 +34,8 @@ def is_allowed_browser_origin(origin: str) -> bool:
         return False
     if parsed.scheme == "chrome-extension":
         return bool(parsed.hostname)
+    if (parsed.hostname or "").lower() == "www.bilibili.com":
+        return parsed.scheme == "https"
     return parsed.scheme in {"http", "https"} and (parsed.hostname or "").lower() in ALLOWED_BROWSER_HOSTS
 
 
@@ -279,14 +284,22 @@ class _BrowserStatusHandler(BaseHTTPRequestHandler):
 class BrowserStatusServer:
     def __init__(self, host: str = "127.0.0.1", port: int = 8765) -> None:
         self.host = host
-        self.port = int(port)
+        self._preferred_port = int(port)
+        self.port = self._preferred_port
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
-        self._server = ThreadingHTTPServer((self.host, self.port), _BrowserStatusHandler)
+        try:
+            self._server = ThreadingHTTPServer((self.host, self._preferred_port), _BrowserStatusHandler)
+        except OSError as exc:
+            if exc.errno not in {errno.EADDRINUSE, errno.EACCES, 10013, 10048} and getattr(exc, "winerror", None) not in {10013, 10048}:
+                raise
+            logger.warning("Browser bridge port %s unavailable; selecting an ephemeral port", self._preferred_port)
+            self._server = ThreadingHTTPServer((self.host, 0), _BrowserStatusHandler)
+        self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(
             target=self._server.serve_forever,
             name="browser-status-bridge",

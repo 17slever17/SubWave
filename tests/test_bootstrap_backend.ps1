@@ -21,7 +21,10 @@ foreach ($functionName in @(
     "Select-LlamaBackend",
     "Convert-CudaVersionToWheelTag",
     "Test-Cuda124RuntimeAvailable",
-    "Get-LlamaBackendFromDirectory"
+    "Get-LlamaBackendFromDirectory",
+    "Test-LlamaVersionSupported",
+    "Test-LlamaServerSupported",
+    "Install-LlamaServer"
 )) {
     $functionAst = $bootstrapAst.Find(
         {
@@ -54,6 +57,14 @@ Assert-Equal $true (Test-Cuda124RuntimeAvailable "cu132") "CUDA 13.x acceptance"
 Assert-Equal "cu123" (Convert-CudaVersionToWheelTag "| CUDA Version : 12.3 |") "CUDA Version parsing"
 Assert-Equal "cu132" (Convert-CudaVersionToWheelTag "| CUDA UMD Version : 13.3 |") "CUDA UMD Version parsing"
 Assert-Equal $null (Convert-CudaVersionToWheelTag "nvidia-smi reported no runtime version") "Missing CUDA version"
+Assert-Equal $false (Test-LlamaVersionSupported "version: 10173 (e9fa0781f)") "Old legacy build"
+Assert-Equal $false (Test-LlamaVersionSupported "version: 13096 (abcdef)") "Build below minimum"
+Assert-Equal $true (Test-LlamaVersionSupported "version: 13097 (abcdef)") "Minimum legacy build"
+Assert-Equal $true (Test-LlamaVersionSupported "version: 0.5.0-dev (build 13097, commit abcdef)") "Semantic version with build"
+Assert-Equal $false (Test-LlamaVersionSupported "version: 1.0.0 (build 10173, commit abcdef)") "Semantic version with old build"
+Assert-Equal $false (Test-LlamaVersionSupported "version: 1.0.0") "Semantic version without build"
+Assert-Equal $false (Test-LlamaVersionSupported "unrecognized 99999") "Unknown version"
+Assert-Equal $false (Test-LlamaServerSupported -ServerExe (Join-Path $env:TEMP 'nonexistent-llama-server.exe')) "Failed version probe"
 
 $nvidiaSmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
 if ($nvidiaSmi) {
@@ -79,6 +90,9 @@ if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($tempRoot)) -ne $tempPare
 
 try {
     New-Item -ItemType Directory -Path $tempRoot | Out-Null
+    $probe = Join-Path $tempRoot "llama-version.cmd"
+    [IO.File]::WriteAllLines($probe, @('@echo off', 'echo version: 1.1.1-dev (build 13097, commit abcdef) 1>&2', 'exit /b 0'))
+    Assert-Equal $true (Test-LlamaServerSupported -ServerExe $probe) "Version on native stderr"
 
     $fakeWindowsDir = Join-Path $tempRoot "fake-windows"
     $fakeSystem32 = Join-Path $fakeWindowsDir "System32"
@@ -108,6 +122,25 @@ try {
     Remove-Item -LiteralPath (Join-Path $tempRoot "ggml-vulkan.dll") -Force
     Remove-Item -LiteralPath $markerPath -Force
     Assert-Equal "cpu" (Get-LlamaBackendFromDirectory -BinDir $tempRoot) "Legacy CPU detection"
+
+    $AppDir = Join-Path $tempRoot 'app'
+    $installedBin = Join-Path $AppDir 'bin\llama.cpp'
+    New-Item -ItemType Directory -Path $installedBin -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $installedBin 'llama-server.exe'), '')
+    function Test-LlamaServerSupported { param($ServerExe) return $script:mockSupported }
+    function Invoke-RestMethod { throw 'release lookup reached' }
+    $script:mockSupported = $true
+    Install-LlamaServer -Backend cpu
+    Assert-Equal 'cpu' ([IO.File]::ReadAllText((Join-Path $installedBin 'runtime-backend.txt'))) 'Supported runtime reused'
+    $script:mockSupported = $false
+    $lookupReached = $false
+    try { Install-LlamaServer -Backend cpu }
+    catch {
+        if ($_.Exception.Message -ne 'release lookup reached') { throw }
+        $lookupReached = $true
+    }
+    Assert-Equal $true $lookupReached 'Unsupported matching backend requests upgrade'
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $installedBin 'llama-server.exe')) 'Existing runtime retained on lookup failure'
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {

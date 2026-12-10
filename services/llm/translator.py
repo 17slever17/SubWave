@@ -11,6 +11,7 @@ from services.runtime.paths import resolve_runtime_path
 from services.filters.text import collapse_repeated_text, has_repeated_token_loop, text_preview
 from services.llm.llama_server import NativeLlamaServer, get_runtime_backend
 from services.llm.prompts import PromptStore
+from services.llm.plamo_prompt import build_prompt_parts
 
 
 class LLMTranslator:
@@ -23,6 +24,8 @@ class LLMTranslator:
         self.logger = logging.getLogger(__name__)
 
         self.model_path = self._get_val("model_path")
+        model_basename = str(self.model_path or "").replace("\\", "/").rsplit("/", 1)[-1]
+        self.is_plamo = model_basename.casefold() == "translate-plamo-3-sub-0.8b-q4_k_m.gguf"
         self.device = str(self._get_val("device", "auto"))
         self.mtp_enabled = bool(self._get_val("mtp_enabled", True))
         self.mtp_model_path = str(self._get_val("mtp_model_path", "auto"))
@@ -188,22 +191,28 @@ class LLMTranslator:
             self._VULKAN_WARMUP_TIMEOUT_S,
             min(self._VULKAN_WARMUP_MAX_TOKENS, max(1, self.max_tokens)),
         )
-        response = self.llm.create_chat_completion(
-            messages=self._build_messages(synthetic_source),
-            max_tokens=min(self._VULKAN_WARMUP_MAX_TOKENS, max(1, self.max_tokens)),
-            stop=[
-                "[PREVIOUS_SOURCE]",
-                "[PREVIOUS_TRANSLATION]",
-                "[CURRENT_SOURCE]",
-                "<thought>",
-                "</think>",
-            ],
-            temperature=0.0,
-            min_p=0.1,
-            top_k=3,
-            repeat_penalty=self.repeat_penalty,
-            timeout=self._VULKAN_WARMUP_TIMEOUT_S,
-        )
+        if self.is_plamo:
+            response = self._plamo_completion(
+                synthetic_source, "", "", min(self._VULKAN_WARMUP_MAX_TOKENS, max(1, self.max_tokens)),
+                self._VULKAN_WARMUP_TIMEOUT_S,
+            )
+        else:
+            response = self.llm.create_chat_completion(
+                messages=self._build_messages(synthetic_source),
+                max_tokens=min(self._VULKAN_WARMUP_MAX_TOKENS, max(1, self.max_tokens)),
+                stop=[
+                    "[PREVIOUS_SOURCE]",
+                    "[PREVIOUS_TRANSLATION]",
+                    "[CURRENT_SOURCE]",
+                    "<thought>",
+                    "</think>",
+                ],
+                temperature=0.0,
+                min_p=0.1,
+                top_k=3,
+                repeat_penalty=self.repeat_penalty,
+                timeout=self._VULKAN_WARMUP_TIMEOUT_S,
+            )
         if not response.get("choices"):
             raise RuntimeError("llama-server returned no warmup completion")
         self.logger.info(
@@ -251,6 +260,17 @@ class LLMTranslator:
             {"role": "user", "content": "\n\n".join(user_parts)},
         ]
 
+    def _plamo_completion(self, text, context_text, context_translation, max_tokens, timeout=None):
+        template, style, gender = self.prompt_store.get_plamo_prompt(
+            self.prompt_preset, self.source_language, self.target_language,
+        )
+        parts = build_prompt_parts(
+            text, self.source_language, self.target_language, context_text,
+            context_translation, self.context_subtitles, template,
+            plamo_style=style, plamo_gender=gender,
+        )
+        return self.llm.create_plamo_completion(parts=parts, max_tokens=max_tokens, timeout=timeout)
+
     def translate(
         self,
         text: str,
@@ -269,30 +289,34 @@ class LLMTranslator:
                 "repeat_penalty": self.repeat_penalty,
             }
             inference_started_at = time.monotonic()
-            response = self.llm.create_chat_completion(
-                messages=self._build_messages(text, context_text, context_translation),
-                max_tokens=self.max_tokens,
-                stop=[
-                    "[PREVIOUS_SOURCE]",
-                    "[PREVIOUS_TRANSLATION]",
-                    "[CURRENT_SOURCE]",
-                    "<thought>",
-                    "</think>",
-                ],
-                **generation_options,
-            )
-            inference_elapsed_s = time.monotonic() - inference_started_at
-            if inference_elapsed_s >= 2.0:
-                timings = response.get("timings") or {}
-                self.logger.warning(
-                    "Slow LLM request: total=%.2fs prompt_ms=%s predicted_ms=%s "
-                    "predicted_tokens=%s predicted_per_second=%s",
-                    inference_elapsed_s,
-                    timings.get("prompt_ms", "n/a"),
-                    timings.get("predicted_ms", "n/a"),
-                    timings.get("predicted_n", "n/a"),
-                    timings.get("predicted_per_second", "n/a"),
+            if self.is_plamo:
+                response = self._plamo_completion(text, context_text, context_translation, self.max_tokens)
+            else:
+                response = self.llm.create_chat_completion(
+                    messages=self._build_messages(text, context_text, context_translation),
+                    max_tokens=self.max_tokens,
+                    stop=[
+                        "[PREVIOUS_SOURCE]",
+                        "[PREVIOUS_TRANSLATION]",
+                        "[CURRENT_SOURCE]",
+                        "<thought>",
+                        "</think>",
+                    ],
+                    **generation_options,
                 )
+            inference_elapsed_s = time.monotonic() - inference_started_at
+            timings = response.get("timings") or {}
+            self.logger.debug(
+                "LLM request: total=%.2fs prompt_ms=%s prompt_tokens=%s cached_tokens=%s "
+                "predicted_ms=%s predicted_tokens=%s predicted_per_second=%s",
+                inference_elapsed_s,
+                timings.get("prompt_ms", "n/a"),
+                timings.get("prompt_n", "n/a"),
+                timings.get("cache_n", "n/a"),
+                timings.get("predicted_ms", "n/a"),
+                timings.get("predicted_n", "n/a"),
+                timings.get("predicted_per_second", "n/a"),
+            )
             result = response["choices"][0]["message"]["content"].strip()
 
             prefixes = [
@@ -303,7 +327,7 @@ class LLMTranslator:
                 "Перевод:",
                 "Ответ:",
             ]
-            for prefix in prefixes:
+            for prefix in ([] if self.is_plamo else prefixes):
                 if result.lower().startswith(prefix.lower()):
                     result = result[len(prefix) :].lstrip(": ").strip()
                     break

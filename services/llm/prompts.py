@@ -156,6 +156,22 @@ class PromptStore:
         target_language: str,
         field: str,
     ) -> str:
+        preset = self._resolve_preset(preset_id, source_language, target_language)
+        return self._render_field(preset, field, source_language, target_language)
+
+    def get_plamo_prompt(
+        self, preset_id: str | None, source_language: str, target_language: str,
+    ) -> tuple[str, str | None, str | None]:
+        preset = self._resolve_preset(preset_id, source_language, target_language)
+
+        def render(field: str) -> str:
+            return self._render_field(preset, field, source_language, target_language)
+
+        return (render("template"),
+                render("plamo_style") if isinstance(preset.get("plamo_style"), str) else None,
+                render("plamo_gender") if isinstance(preset.get("plamo_gender"), str) else None)
+
+    def _resolve_preset(self, preset_id: str | None, source_language: str, target_language: str):
         data = self.load()
         resolved_id = preset_id or data.get("active") or self._infer_preset(source_language, target_language)
         preset = data["presets"].get(str(resolved_id))
@@ -163,6 +179,12 @@ class PromptStore:
             inferred = self._infer_preset(source_language, target_language)
             logger.warning("[prompts.get] missing preset=%s; fallback=%s", resolved_id, inferred)
             preset = data["presets"].get(inferred, FACTORY_PROMPTS[DEFAULT_PROMPT_ID])
+        return preset
+
+    @staticmethod
+    def _render_field(
+        preset: dict[str, Any], field: str, source_language: str, target_language: str,
+    ) -> str:
         template = str(preset.get(field, "")).strip()
         return (
             template

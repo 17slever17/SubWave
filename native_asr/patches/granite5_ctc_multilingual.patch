@@ -1,0 +1,72 @@
+diff --git a/scripts/convert-granite5_ctc.py b/scripts/convert-granite5_ctc.py
+index f3578f67..39487122 100755
+--- a/scripts/convert-granite5_ctc.py
++++ b/scripts/convert-granite5_ctc.py
+@@ -261,17 +261,17 @@ def read_tokenizer(model_dir: Path, pad_token: str | None) -> dict:
+ 
+ 
+ def read_hparams(config: dict, preproc: dict, processor: dict) -> dict:
+-    """Merge config.json + the two front-end config files into GGUF hparams.
++    """Merge config.json + front-end metadata into GGUF hparams.
+ 
+-    The repo ships two front-end descriptions that must agree:
++    The mainline front-end config is required. The legacy config is optional:
+       processor_config.json   mainline GraniteSpeech5FeatureExtractor (the one
+                               transformers>=5.16 actually instantiates), which
+                               names the stacked width as `feature_size`.
+-      preprocessor_config.json  the stale trust_remote_code CtcConformerProcessor,
+-                              the only file that spells `stack_factor`/`deltas`.
+-    Mainline wins on every shared field; the stale file is read only for the two
+-    keys mainline omits, and every overlapping value is cross-checked so a
+-    future snapshot cannot let them drift apart silently.
++      preprocessor_config.json  optional stale trust_remote_code
++                              CtcConformerProcessor metadata.
++    Mainline wins on every shared field; any overlapping legacy values are
++    cross-checked. When legacy metadata is absent, the converter uses its
++    Granite 5 frontend defaults and validates their product against feature_size.
+     """
+     enc = config["encoder_config"]
+     fe = (processor or {}).get("feature_extractor") or {}
+@@ -345,6 +345,11 @@ def read_hparams(config: dict, preproc: dict, processor: dict) -> dict:
+     # the mainline feature extractor's feature_size, the derived
+     # (mel x delta x stack) product, and the encoder's input_linear.
+     feature_size = fe.get("feature_size")
++    if not preproc and feature_size is None:
++        raise SystemExit(
++            "preprocessor_config.json is absent and processor_config.json "
++            "does not provide feature_size to validate Granite frontend defaults"
++        )
+     if feature_size is not None and int(feature_size) != hp["enc_input_dim"]:
+         raise SystemExit(
+             f"front-end width disagreement: processor_config.json"
+@@ -516,7 +521,8 @@ def main(argv: list[str]) -> int:
+     print(f"Source: {model_dir}")
+ 
+     config = json.loads((model_dir / "config.json").read_text())
+-    preproc = json.loads((model_dir / "preprocessor_config.json").read_text())
++    preproc_path = model_dir / "preprocessor_config.json"
++    preproc = json.loads(preproc_path.read_text()) if preproc_path.exists() else {}
+     processor_path = model_dir / "processor_config.json"
+     processor = json.loads(processor_path.read_text()) if processor_path.exists() else {}
+     tok_config = json.loads((model_dir / "tokenizer_config.json").read_text())
+@@ -602,7 +608,7 @@ def main(argv: list[str]) -> int:
+         version="5.0",
+         size_label=size_label,
+         file_type=int(reference_file_type),
+-        languages=["en"],
++        languages=["en", "fr", "de", "es", "pt", "it", "ja"],
+         author="IBM",
+         organization="ibm-granite",
+         license=license_id,
+@@ -610,8 +616,9 @@ def main(argv: list[str]) -> int:
+         license_link=license_url,
+         repo_url=f"https://huggingface.co/{repo_id}",
+         description=(
+-            "English encoder-CTC ASR. 16-block Granite Conformer encoder with "
+-            "block-local Shaw attention, 8x temporal subsampling and "
++            "Multilingual English, French, German, Spanish, Portuguese, Italian, "
++            "and Japanese encoder-CTC ASR. 16-block Granite Conformer encoder "
++            "with block-local Shaw attention, 8x temporal subsampling and "
+             "self-conditioned CTC over a 16384-entry BPE vocabulary; "
+             "non-autoregressive greedy decode." + license_note
+         ),

@@ -1,0 +1,9 @@
+{
+  "abi_version": 1,
+  "archive_name": "subwave-native-asr-windows-x64-v1.zip",
+  "platform": "windows-x86_64",
+  "schema_version": 1,
+  "sha256": "f3e6a3f271e623297270f68abb0c3b0d2626c613b95b30ccbeecddd7365ce341",
+  "size_bytes": 5359745,
+  "upstream_revision": "4d7c1ccefd39e5a9ea36cca5f8fefc6dcc14b99b"
+}

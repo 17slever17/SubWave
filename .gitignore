@@ -25,6 +25,8 @@ config.yaml
 .env.*
 
 third_party/
+.local/native-asr/
+runtime/native_asr/
 benchmarks/
 tests/*.jsonl
 generate_preference_candidates_gguf.py
@@ -41,3 +43,7 @@ scripts/upload_hf_*.py
 scripts/build_imatrix_calibration.py
 scripts/build_tensor_type_file.py
 scripts/extract_tensor_type_file.py
+
+# Local evaluation data and generated native runtime installations/builds.
+/artifacts/
+/runtime/

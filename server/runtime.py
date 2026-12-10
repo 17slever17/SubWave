@@ -39,6 +39,8 @@ class RuntimeStatus:
     exit_code: int | None = None
     last_error: str = ""
     paused: bool = False
+    browser_bridge_port: int | None = None
+    browser_audio_port: int | None = None
 
 
 class RuntimeController:
@@ -46,6 +48,7 @@ class RuntimeController:
         self._process: asyncio.subprocess.Process | None = None
         self._job_handle: int | None = None
         self._status = RuntimeStatus()
+        self.browser_bridge_host: str | None = None
         self._lock = asyncio.Lock()
         self._start_generation = 0
         self._start_in_progress = False
@@ -154,6 +157,7 @@ class RuntimeController:
                     creationflags=creationflags,
                 )
                 self._job_handle = assign_kill_on_close_job(pid=self._process.pid)
+                self.browser_bridge_host = str(config.get("overlay", {}).get("browser_bridge_host", "127.0.0.1"))
             except Exception as exc:
                 logger.exception("[runtime.start] process launch failed")
                 if self._process and self._process.returncode is None:
@@ -240,6 +244,9 @@ class RuntimeController:
         async with self._lock:
             self._start_generation += 1
             process = self._process
+            self._status.browser_bridge_port = None
+            self._status.browser_audio_port = None
+            self.browser_bridge_host = None
             if not process or process.returncode is not None:
                 self._release_job_handle()
                 self._process = None
@@ -315,11 +322,11 @@ class RuntimeController:
                 for part in parts[:-1]:
                     text = part.decode("utf-8", errors="replace").rstrip()
                     if text:
-                        await self._append_log(text)
+                        await self._append_log(text, process=process)
             if buffer:
                 text = buffer.decode("utf-8", errors="replace").rstrip()
                 if text:
-                    await self._append_log(text)
+                    await self._append_log(text, process=process)
             logger.debug("[runtime.stream] stream=%s eof", stream_name)
 
         try:
@@ -332,6 +339,9 @@ class RuntimeController:
                 self._status.paused = False
                 self._status.exit_code = code
                 self._status.pid = None
+                self._status.browser_bridge_port = None
+                self._status.browser_audio_port = None
+                self.browser_bridge_host = None
                 self._status.stopped_at = asyncio.get_running_loop().time()
                 self._status.last_error = "" if code == 0 else f"Process exited with code {code}"
                 self._process = None
@@ -339,6 +349,11 @@ class RuntimeController:
                 await self._publish_status()
         except Exception as exc:
             logger.exception("[runtime.stream] failed")
+            if self._process is not process:
+                return
+            self._status.browser_bridge_port = None
+            self._status.browser_audio_port = None
+            self.browser_bridge_host = None
             self._status.state = "error"
             self._status.phase = "error"
             self._status.last_error = str(exc)
@@ -349,8 +364,13 @@ class RuntimeController:
         self._job_handle = None
         close_windows_handle(handle)
 
-    async def _append_log(self, line: str) -> None:
+    async def _append_log(self, line: str, process: asyncio.subprocess.Process | None = None) -> None:
         if line.startswith(RUNTIME_EVENT_PREFIX):
+            if line[len(RUNTIME_EVENT_PREFIX):].startswith(("browser_bridge_port:", "browser_audio_port:")) and (
+                process is not self._process or process is None or process.returncode is not None
+                or self._status.state in {"stopping", "error"}
+            ):
+                return
             await self._handle_runtime_event(line[len(RUNTIME_EVENT_PREFIX):])
             return
         progress_key = line.split("]", 1)[0] if line.startswith("[download:") else ""
@@ -368,7 +388,12 @@ class RuntimeController:
             self._log_subscribers.discard(queue)
 
     async def _handle_runtime_event(self, event: str) -> None:
-        if event == "initializing_stt":
+        if event.startswith(("browser_bridge_port:", "browser_audio_port:")):
+            field, _, value = event.partition(":")
+            if len(value) > 5 or not value.isascii() or not value.isdigit() or not 1 <= int(value) <= 65535:
+                return
+            setattr(self._status, field, int(value))
+        elif event == "initializing_stt":
             self._status.phase = "initializing_stt"
         elif event == "initializing_llm":
             self._status.phase = "initializing_llm"

@@ -20,7 +20,11 @@ from services.llm.translator import LLMTranslator
 from services.browser.overlay import SubtitleOverlay
 from services.browser.status import BrowserStatusServer, STORE
 from services.runtime.events import emit_runtime_event
-from services.filters.text import is_context_leak, strip_repeated_subtitle_prefix
+from services.filters.text import (
+    has_translatable_content,
+    is_context_leak,
+    strip_repeated_subtitle_prefix,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -309,10 +313,7 @@ def append_translation_log(log_path: str, payload: str, max_bytes: int) -> None:
 
 
 def is_translatable_text(text: str) -> bool:
-    if not text:
-        return False
-    alnum_count = sum(ch.isalnum() for ch in text)
-    return alnum_count >= 3
+    return has_translatable_content(text)
 
 
 def is_identity_translation(source_text: str, translated_text: str) -> bool:
@@ -386,6 +387,7 @@ async def main():
                 port=int(getattr(config.overlay, "browser_bridge_port", 8765)),
             )
             browser_bridge.start()
+            emit_runtime_event(f"browser_bridge_port:{browser_bridge.port}")
         if str(getattr(config.overlay, "mode", "desktop")).strip().lower() == "desktop":
             logger.info("Initializing desktop subtitle overlay...")
             overlay = SubtitleOverlay(config.overlay)
@@ -475,12 +477,6 @@ async def main():
                 finally:
                     emit_runtime_event("llm_end")
                 translation_elapsed_s = time.monotonic() - translation_started_at
-                if translation_elapsed_s >= 2.0:
-                    logger.warning(
-                        "Slow translation completed: elapsed=%.2fs source=%r",
-                        translation_elapsed_s,
-                        text_chunk,
-                    )
                 max_translation_latency_s = float(
                     getattr(
                         config.translation,
@@ -655,6 +651,9 @@ if __name__ == "__main__":
         exit_code = asyncio.run(main())
     except KeyboardInterrupt:
         exit_code = 130
+    except Exception:
+        exit_code = 1
+        logger.exception("Realtime translator startup failed")
     finally:
         if os.name == "nt":
             try:

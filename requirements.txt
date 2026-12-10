@@ -5,8 +5,8 @@ pyyaml==6.0.3
 sounddevice==0.5.5
 numpy==1.26.4
 soxr==1.0.0
-sherpa-onnx==1.13.4
-sherpa-onnx-bin==1.13.4
+sherpa-onnx==1.13.8
+sherpa-onnx-bin==1.13.8
 fireredvad==0.0.2
 onnxruntime==1.27.0
 deepfilternet==0.5.6

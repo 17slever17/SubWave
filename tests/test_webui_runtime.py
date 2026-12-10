@@ -1,9 +1,11 @@
 import asyncio
+import ast
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest import mock
+from types import SimpleNamespace
 
 from configs.settings import context_window_for_subtitles
 from server.config_service import ConfigService
@@ -45,6 +47,8 @@ class RuntimePauseTests(unittest.IsolatedAsyncioTestCase):
         controller._process = process
         controller._status.pid = process.pid
         controller._status.state = "running"
+        controller._status.browser_bridge_port = 12345
+        controller._status.browser_audio_port = 12346
 
         paused = await controller.pause()
         resumed = await controller.resume()
@@ -55,6 +59,8 @@ class RuntimePauseTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(paused["paused"])
         self.assertEqual(resumed["state"], "running")
         self.assertFalse(resumed["paused"])
+        self.assertEqual(paused["browser_bridge_port"], 12345)
+        self.assertEqual(resumed["browser_audio_port"], 12346)
 
     async def test_stop_requests_graceful_child_shutdown_before_killing(self):
         controller = RuntimeController()
@@ -89,7 +95,9 @@ class RuntimePauseTests(unittest.IsolatedAsyncioTestCase):
             side_effect=blocked_model_download,
         ), mock.patch(
             "server.runtime.asyncio.create_subprocess_exec",
-        ) as create_process:
+        ) as create_process, mock.patch(
+            "server.runtime.CONFIG_PATH", Path(__file__).resolve().parents[1] / "configs" / "config.reset.yaml"
+        ):
             start_task = asyncio.create_task(controller.start())
             await asyncio.wait_for(asyncio.to_thread(download_started.wait, 2), timeout=3)
 
@@ -104,6 +112,40 @@ class RuntimePauseTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RuntimePhaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_port_events_require_live_current_process_and_clear_on_stop(self):
+        controller = RuntimeController()
+        process = _GracefulFakeProcess()
+        stale = _FakeProcess()
+        controller._process = process
+        controller._status.state = "running"
+        for field, port in (("browser_bridge_port", 54321), ("browser_audio_port", 54322)):
+            await controller._append_log(f"{RUNTIME_EVENT_PREFIX}{field}:{port}", process=stale)
+            self.assertIsNone(controller.status()[field])
+            await controller._append_log(f"{RUNTIME_EVENT_PREFIX}{field}:{port}", process=process)
+            self.assertEqual(controller.status()[field], port)
+            await controller._append_log(f"{RUNTIME_EVENT_PREFIX}{field}:" + "9" * 5000, process=process)
+            self.assertEqual(controller.status()[field], port)
+        await controller.stop()
+        for field in ("browser_bridge_port", "browser_audio_port"):
+            await controller._append_log(f"{RUNTIME_EVENT_PREFIX}{field}:1234", process=process)
+            self.assertIsNone(controller.status()[field])
+
+    async def test_port_events_clear_on_process_failure(self):
+        controller = RuntimeController()
+        process = _GracefulFakeProcess()
+        process.stdout = process.stderr = None
+        async def fail():
+            process.returncode = 1
+            return 1
+        process.wait = fail
+        controller._process = process
+        controller._status.browser_bridge_port = 1234
+        controller._status.browser_audio_port = 1235
+        await controller._stream_process(process)
+        self.assertEqual(controller.status()["state"], "error")
+        self.assertIsNone(controller.status()["browser_bridge_port"])
+        self.assertIsNone(controller.status()["browser_audio_port"])
+
     async def test_phase_events_are_hidden_and_track_overlapping_work(self):
         controller = RuntimeController()
         controller._status.state = "running"
@@ -126,6 +168,27 @@ class RuntimePhaseTests(unittest.IsolatedAsyncioTestCase):
         await controller._append_log("[download:STT model] 20.0%")
 
         self.assertEqual(list(controller._logs), ["[download:STT model] 20.0%"])
+
+
+class RuntimeEntryPointTests(unittest.TestCase):
+    def test_windows_startup_failure_logs_and_exits_nonzero(self):
+        tree = ast.parse((Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8"))
+        entry = tree.body[-1]
+        code = compile(ast.Module(body=[entry], type_ignores=[]), "main.py", "exec")
+        logger = mock.Mock()
+        exit_call = mock.Mock(side_effect=SystemExit)
+        context = {
+            "__name__": "__main__",
+            "main": mock.Mock(return_value=None),
+            "asyncio": SimpleNamespace(run=mock.Mock(side_effect=RuntimeError("bind failed"))),
+            "os": SimpleNamespace(name="nt", _exit=exit_call),
+            "sys": SimpleNamespace(stdout=mock.Mock(), stderr=mock.Mock()),
+            "logger": logger,
+        }
+        with self.assertRaises(SystemExit):
+            exec(code, context)
+        exit_call.assert_called_once_with(1)
+        logger.exception.assert_called_once()
 
 
 class ConfigPersistenceTests(unittest.TestCase):
@@ -185,6 +248,8 @@ class PerformancePresetTests(unittest.TestCase):
         potato = PRESETS[-1]["patch"]["translation"]
         self.assertEqual(potato["device"], "cpu")
         self.assertEqual(potato["n_gpu_layers"], 0)
+        self.assertEqual(potato["model_path"], "models/translate-plamo-3-sub-0.8b-Q4_K_M.gguf")
+        self.assertFalse(potato["mtp_enabled"])
 
 
 class PromptStoreSafetyTests(unittest.TestCase):

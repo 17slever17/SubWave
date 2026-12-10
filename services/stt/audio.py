@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
+from collections import deque
 from dataclasses import dataclass
-from queue import Empty, Full, Queue
+from queue import Empty
+from threading import Lock
 from typing import Optional
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -12,6 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 import numpy as np
 import sounddevice as sd
 import soxr
+from services.runtime.events import emit_runtime_event
 
 logger = logging.getLogger(__name__)
 
@@ -32,43 +36,108 @@ class PCMChunk:
     channels: int
     timestamp: float
     source_name: str
+    discontinuity: bool = False
+
+
+BROWSER_PCM_MAGIC = b"PCM2"
+BROWSER_PCM_HEADER_SIZE = 32
+BROWSER_PCM_MAX_FRAME_BYTES = 1_048_608
+BROWSER_PCM_MAX_SAFE_INTEGER = (1 << 53) - 1
+BROWSER_PCM_MAX_FUTURE_S = 60.0
+BROWSER_PCM_MAX_AGE_S = 24 * 60 * 60
+
+
+def _decode_browser_pcm_frame(
+    message: bytes,
+    sample_rate: int,
+) -> tuple[int, int, float, bool, int, np.ndarray]:
+    if (
+        len(message) < BROWSER_PCM_HEADER_SIZE
+        or len(message) > BROWSER_PCM_MAX_FRAME_BYTES
+    ):
+        raise ValueError(f"Invalid browser PCM frame size: {len(message)}")
+    if message[:4] != BROWSER_PCM_MAGIC:
+        raise ValueError("Unsupported browser PCM frame; protocol v2 is required")
+
+    cursor = int.from_bytes(message[4:12], "little", signed=False)
+    sample_count = int.from_bytes(message[12:16], "little", signed=False)
+    capture_end_us = int.from_bytes(message[16:24], "little", signed=False)
+    flags = message[24]
+    reserved = message[25:28]
+    dropped_frames = int.from_bytes(message[28:32], "little", signed=False)
+    if cursor > BROWSER_PCM_MAX_SAFE_INTEGER:
+        raise ValueError("Browser PCM sample cursor exceeds JavaScript safe integer range")
+    if sample_count <= 0 or sample_count > sample_rate:
+        raise ValueError(f"Invalid browser PCM sample count: {sample_count}")
+    if cursor + sample_count > BROWSER_PCM_MAX_SAFE_INTEGER:
+        raise ValueError("Browser PCM sample range exceeds JavaScript safe integer range")
+    if len(message) != BROWSER_PCM_HEADER_SIZE + sample_count * 4:
+        raise ValueError("Browser PCM sample count does not match frame size")
+    if capture_end_us <= 0 or capture_end_us > BROWSER_PCM_MAX_SAFE_INTEGER:
+        raise ValueError("Invalid browser PCM capture timestamp")
+    if flags & ~0x01 or reserved != b"\0\0\0":
+        raise ValueError("Invalid browser PCM frame flags")
+    if dropped_frames > 1_000_000:
+        raise ValueError("Invalid browser PCM dropped-frame count")
+
+    samples = np.frombuffer(
+        message,
+        dtype="<f4",
+        count=sample_count,
+        offset=BROWSER_PCM_HEADER_SIZE,
+    )
+    if not np.all(np.isfinite(samples)):
+        raise ValueError("Browser PCM frame contains non-finite samples")
+    return (
+        cursor,
+        sample_count,
+        capture_end_us / 1_000_000.0,
+        bool(flags & 0x01),
+        dropped_frames,
+        samples,
+    )
 
 
 class PCMChunkBuffer:
     def __init__(self, max_chunks: int = 256, drop_oldest_on_overflow: bool = True):
-        self._queue: Queue[PCMChunk] = Queue(maxsize=max_chunks)
+        self._queue: deque[PCMChunk] = deque()
+        self._lock = Lock()
         self.max_chunks = max_chunks
         self.drop_oldest_on_overflow = drop_oldest_on_overflow
         self.dropped_chunks = 0
         self.total_pushed = 0
+        self._pending_discontinuity = False
 
     def push(self, chunk: PCMChunk) -> None:
-        try:
-            self._queue.put_nowait(chunk)
-            self.total_pushed += 1
-            return
-        except Full:
-            if not self.drop_oldest_on_overflow:
+        with self._lock:
+            if self.max_chunks > 0 and len(self._queue) >= self.max_chunks:
+                if not self.drop_oldest_on_overflow:
+                    self.dropped_chunks += 1
+                    self._pending_discontinuity = True
+                    return
+
+                self._queue.popleft()
                 self.dropped_chunks += 1
-                return
+                if self._queue:
+                    self._queue[0].discontinuity = True
+                else:
+                    self._pending_discontinuity = True
 
-        try:
-            self._queue.get_nowait()
-        except Empty:
-            pass
-
-        try:
-            self._queue.put_nowait(chunk)
+            if self._pending_discontinuity:
+                chunk.discontinuity = True
+                self._pending_discontinuity = False
+            self._queue.append(chunk)
             self.total_pushed += 1
-            self.dropped_chunks += 1
-        except Full:
-            self.dropped_chunks += 1
 
     def get_nowait(self) -> PCMChunk:
-        return self._queue.get_nowait()
+        with self._lock:
+            if not self._queue:
+                raise Empty
+            return self._queue.popleft()
 
     def qsize(self) -> int:
-        return self._queue.qsize()
+        with self._lock:
+            return len(self._queue)
 
 
 def query_audio_devices() -> list[dict]:
@@ -184,7 +253,8 @@ class BrowserPCMWebSocketCapture:
         buffer: PCMChunkBuffer,
     ):
         self.host = str(host)
-        self.port = int(port)
+        self._preferred_port = int(port)
+        self.port = self._preferred_port
         self.target_samplerate = int(target_samplerate)
         self.gain = float(gain)
         self.buffer = buffer
@@ -236,69 +306,213 @@ class BrowserPCMWebSocketCapture:
                 )
 
         resampler = StreamingAudioResampler(48000, self.target_samplerate)
-        expected_sequence: int | None = None
+        expected_cursor: int | None = None
+        active_session_id: str | None = None
+        anchor_cursor = 0
+        anchor_epoch_us = 0
+        discontinuity_pending = True
+        last_capture_end: float | None = None
         logger.info("Browser audio extension connected.")
         try:
             await websocket.send(
                 json.dumps(
                     {
                         "type": "ready",
+                        "protocol_version": 2,
                         "format": "f32le",
+                        "clock": "unix-epoch-us",
                         "target_sample_rate": self.target_samplerate,
                     }
                 )
             )
             async for message in websocket:
                 if isinstance(message, str):
-                    payload = json.loads(message)
+                    try:
+                        payload = json.loads(message)
+                    except (TypeError, json.JSONDecodeError):
+                        await websocket.close(
+                            code=1002,
+                            reason="Invalid stream metadata; reload the browser extension",
+                        )
+                        return
+                    if not isinstance(payload, dict):
+                        await websocket.close(
+                            code=1002,
+                            reason="Invalid stream metadata; reload the browser extension",
+                        )
+                        return
                     if payload.get("type") != "stream_start":
                         continue
-                    input_rate = int(payload.get("sample_rate", 48000))
-                    channels = int(payload.get("channels", 1))
-                    sample_format = str(payload.get("format", "f32le"))
-                    if input_rate < 8000 or input_rate > 192000:
-                        raise ValueError(
-                            f"Unsupported browser sample rate: {input_rate}"
+                    if (
+                        isinstance(payload.get("protocol_version"), bool)
+                        or payload.get("protocol_version") != 2
+                    ):
+                        reason = (
+                            "Browser audio protocol v2 required; "
+                            "reload the browser extension"
                         )
-                    if channels != 1 or sample_format != "f32le":
-                        raise ValueError(
-                            "Unsupported browser PCM format: "
-                            f"{sample_format}/{channels}ch"
-                        )
+                        logger.warning("Rejected browser audio client: %s", reason)
+                        await websocket.close(code=1002, reason=reason)
+                        return
+                    input_rate = payload.get("sample_rate")
+                    channels = payload.get("channels")
+                    sample_format = payload.get("format")
+                    session_id = payload.get("session_id")
+                    clock = payload.get("clock")
+                    clock_anchor = payload.get("clock_anchor")
+                    if (
+                        isinstance(input_rate, bool)
+                        or not isinstance(input_rate, int)
+                        or not 8000 <= input_rate <= 192000
+                    ):
+                        reason = "Invalid browser sample rate"
+                    elif (
+                        isinstance(channels, bool)
+                        or not isinstance(channels, int)
+                        or channels != 1
+                        or sample_format != "f32le"
+                    ):
+                        reason = "Unsupported browser PCM format"
+                    elif not isinstance(session_id, str) or not 1 <= len(session_id) <= 128:
+                        reason = "Invalid browser session id"
+                    elif clock != "unix-epoch-us":
+                        reason = "Unsupported browser capture clock"
+                    elif not isinstance(clock_anchor, dict):
+                        reason = "Missing browser capture clock anchor"
+                    else:
+                        reason = ""
+                    if reason:
+                        logger.warning("Rejected browser stream metadata: %s", reason)
+                        await websocket.close(code=1002, reason=reason)
+                        return
+
+                    anchor_cursor = clock_anchor.get("sample_cursor")
+                    anchor_epoch_us = clock_anchor.get("epoch_time_us")
+                    if (
+                        isinstance(anchor_cursor, bool)
+                        or not isinstance(anchor_cursor, int)
+                        or not 0 <= anchor_cursor <= BROWSER_PCM_MAX_SAFE_INTEGER
+                        or isinstance(anchor_epoch_us, bool)
+                        or not isinstance(anchor_epoch_us, int)
+                        or not 0 < anchor_epoch_us <= BROWSER_PCM_MAX_SAFE_INTEGER
+                    ):
+                        reason = "Invalid browser capture clock anchor"
+                        logger.warning("Rejected browser stream metadata: %s", reason)
+                        await websocket.close(code=1002, reason=reason)
+                        return
+                    anchor_age = time.time() - anchor_epoch_us / 1_000_000.0
+                    if (
+                        anchor_age < -BROWSER_PCM_MAX_FUTURE_S
+                        or anchor_age > BROWSER_PCM_MAX_AGE_S
+                    ):
+                        reason = "Browser capture clock anchor is unreasonable"
+                        logger.warning("Rejected browser stream metadata: %s", reason)
+                        await websocket.close(code=1002, reason=reason)
+                        return
+
                     resampler = StreamingAudioResampler(
                         input_rate,
                         self.target_samplerate,
                     )
-                    expected_sequence = None
+                    expected_cursor = None
+                    active_session_id = session_id
+                    discontinuity_pending = True
+                    last_capture_end = None
                     logger.info(
-                        "Browser PCM stream started: input_sr=%s target_sr=%s",
+                        "Browser PCM v2 stream started: session=%s input_sr=%s target_sr=%s",
+                        session_id,
                         input_rate,
                         self.target_samplerate,
                     )
                     continue
 
-                if len(message) < 4 or len(message) > 1_048_580:
-                    raise ValueError(
-                        f"Invalid browser PCM frame size: {len(message)}"
+                if active_session_id is None:
+                    reason = "Browser stream metadata required before PCM frames"
+                    logger.warning("Rejected browser audio frame: %s", reason)
+                    await websocket.close(code=1002, reason=reason)
+                    return
+                try:
+                    (
+                        cursor,
+                        sample_count,
+                        capture_end,
+                        frame_discontinuity,
+                        dropped_frames,
+                        samples,
+                    ) = _decode_browser_pcm_frame(message, input_rate)
+                except (TypeError, ValueError) as exc:
+                    reason = str(exc)[:120]
+                    logger.warning("Rejected browser PCM frame: %s", reason)
+                    await websocket.close(code=1002, reason=reason)
+                    return
+
+                now = time.time()
+                if capture_end > now + BROWSER_PCM_MAX_FUTURE_S:
+                    reason = "Browser PCM capture clock is too far in the future"
+                elif capture_end < now - BROWSER_PCM_MAX_AGE_S:
+                    reason = "Browser PCM capture clock is unreasonably old"
+                else:
+                    reason = ""
+                if reason:
+                    logger.warning("Rejected browser PCM frame: %s", reason)
+                    await websocket.close(code=1002, reason=reason)
+                    return
+
+                if expected_cursor is not None and cursor < expected_cursor:
+                    reason = "Browser PCM sample cursor moved backwards or overlaps prior audio"
+                    logger.warning("Rejected browser PCM frame: %s", reason)
+                    await websocket.close(code=1002, reason=reason)
+                    return
+
+                if cursor >= anchor_cursor:
+                    expected_capture_end = (
+                        anchor_epoch_us / 1_000_000.0
+                        + (cursor + sample_count - anchor_cursor) / input_rate
                     )
-                sequence = int.from_bytes(
-                    message[:4],
-                    "little",
-                    signed=False,
-                )
-                if expected_sequence is not None and sequence != expected_sequence:
+                    if abs(capture_end - expected_capture_end) > 0.25:
+                        reason = "Browser PCM timestamp does not match its sample clock"
+                        logger.warning("Rejected browser PCM frame: %s", reason)
+                        await websocket.close(code=1002, reason=reason)
+                        return
+                if (
+                    last_capture_end is not None
+                    and capture_end < last_capture_end - 0.25
+                ):
+                    reason = "Browser PCM capture clock moved backwards"
+                    logger.warning("Rejected browser PCM frame: %s", reason)
+                    await websocket.close(code=1002, reason=reason)
+                    return
+
+                cursor_gap = expected_cursor is not None and cursor != expected_cursor
+                if cursor_gap:
                     logger.warning(
-                        "Browser PCM sequence gap: expected=%s received=%s",
-                        expected_sequence,
-                        sequence,
+                        "Browser PCM sample gap: expected=%s received=%s",
+                        expected_cursor,
+                        cursor,
                     )
+                if dropped_frames:
+                    logger.warning(
+                        "Browser sender dropped %s PCM frames before delivery",
+                        dropped_frames,
+                    )
+                frame_has_gap = (
+                    expected_cursor is None
+                    or cursor_gap
+                    or frame_discontinuity
+                    or dropped_frames > 0
+                )
+                if frame_has_gap:
+                    discontinuity_pending = True
+                if frame_has_gap and expected_cursor is not None:
                     resampler.reset()
-                expected_sequence = (sequence + 1) & 0xFFFFFFFF
-                samples = np.frombuffer(message, dtype="<f4", offset=4)
-                if not samples.size or not np.all(np.isfinite(samples)):
-                    continue
+                expected_cursor = cursor + sample_count
+                last_capture_end = capture_end
                 pcm = resampler.process(samples)
                 if pcm.size:
+                    capture_end_for_pcm = (
+                        capture_end
+                        - resampler.delay_samples / self.target_samplerate
+                    )
                     self.buffer.push(
                         PCMChunk(
                             samples=np.clip(
@@ -308,10 +522,12 @@ class BrowserPCMWebSocketCapture:
                             ),
                             sample_rate=self.target_samplerate,
                             channels=1,
-                            timestamp=time.time(),
+                            timestamp=capture_end_for_pcm,
                             source_name="browser-tab",
+                            discontinuity=discontinuity_pending or frame_has_gap,
                         )
                     )
+                    discontinuity_pending = False
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -334,15 +550,27 @@ class BrowserPCMWebSocketCapture:
                 "Browser tab capture requires the 'websockets' package."
             ) from exc
 
-        async with serve(
-            self._handle_connection,
-            self.host,
-            self.port,
-            compression=None,
-            max_size=1_048_580,
-            ping_interval=20,
-            ping_timeout=20,
-        ):
+        async def bind(port: int):
+            return await serve(
+                self._handle_connection,
+                self.host,
+                port,
+                compression=None,
+                max_size=1_048_580,
+                ping_interval=20,
+                ping_timeout=20,
+            )
+
+        try:
+            server = await bind(self._preferred_port)
+        except OSError as exc:
+            if exc.errno not in {errno.EADDRINUSE, errno.EACCES, 10013, 10048} and getattr(exc, "winerror", None) not in {10013, 10048}:
+                raise
+            logger.warning("Browser audio port %s unavailable; selecting an ephemeral port", self._preferred_port)
+            server = await bind(0)
+        async with server:
+            self.port = int(server.sockets[0].getsockname()[1])
+            emit_runtime_event(f"browser_audio_port:{self.port}")
             logger.info(
                 "Browser PCM bridge listening on ws://%s:%s/audio",
                 self.host,
@@ -398,6 +626,13 @@ class StreamingAudioResampler:
         if audio.size == 0:
             return np.empty(0, dtype=np.float32)
         return self._stream.resample_chunk(audio, last=False).astype(np.float32, copy=False)
+
+    @property
+    def delay_samples(self) -> float:
+        """Pending output duration reported by soxr, in output-rate samples."""
+        if self._stream is None:
+            return 0.0
+        return float(self._stream.delay())
 
     def flush(self) -> np.ndarray:
         if self._stream is None:

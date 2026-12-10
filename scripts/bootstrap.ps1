@@ -165,6 +165,29 @@ function Get-LlamaBackendFromDirectory {
     return $null
 }
 
+function Test-LlamaVersionSupported {
+    param([string]$VersionOutput)
+
+    # Older builds print "version: 10173 (...)"; newer ones include "build 13097".
+    $match = [regex]::Match($VersionOutput, '(?im)^\s*version:\s*(?:\d+\.\d+\.\d+(?:[-+][\w.-]+)?\s*\(\s*build\s+|)(\d+)(?:\s*[,\)]|\s*\()')
+    if (-not $match.Success) { return $false }
+    $build = [long]0
+    return [long]::TryParse($match.Groups[1].Value, [ref]$build) -and $build -ge 13097
+}
+
+function Test-LlamaServerSupported {
+    param([Parameter(Mandatory = $true)][string]$ServerExe)
+
+    try {
+        # llama-server reports a successful version probe on stderr.
+        $ErrorActionPreference = "Continue"
+        $output = & $ServerExe --version 2>&1 | ForEach-Object { $_.ToString() } | Out-String
+        if ($LASTEXITCODE -ne 0) { return $false }
+        return Test-LlamaVersionSupported -VersionOutput $output
+    }
+    catch { return $false }
+}
+
 function Invoke-Checked {
     param(
         [Parameter(Mandatory = $true)][string]$Executable,
@@ -268,13 +291,13 @@ function Install-LlamaServer {
     $serverExe = Join-Path $binDir "llama-server.exe"
     if (Test-Path -LiteralPath $serverExe -PathType Leaf) {
         $installedBackend = Get-LlamaBackendFromDirectory -BinDir $binDir
-        if ($installedBackend -eq $Backend) {
+        if ($installedBackend -eq $Backend -and (Test-LlamaServerSupported -ServerExe $serverExe)) {
             $markerPath = Join-Path $binDir "runtime-backend.txt"
             [IO.File]::WriteAllText($markerPath, $Backend, [Text.Encoding]::ASCII)
             Write-Host "[setup] Existing llama.cpp runtime backend is $Backend."
             return
         }
-        Write-Host "[setup] Replacing llama.cpp runtime ($installedBackend -> $Backend) to avoid mixed backend DLLs."
+        Write-Host "[setup] Replacing llama.cpp runtime (backend '$installedBackend', requested '$Backend'; incompatible or unknown versions also require an upgrade)."
     }
 
     Write-Host "[setup] Installing native llama.cpp runtime ($Backend)..."
@@ -345,6 +368,9 @@ function Install-LlamaServer {
         $stagedBackend = Get-LlamaBackendFromDirectory -BinDir $stagingDir
         if ($stagedBackend -ne $Backend) {
             throw "Downloaded llama.cpp files identify as backend '$stagedBackend', expected '$Backend'."
+        }
+        if (-not (Test-LlamaServerSupported -ServerExe $stagedServerExe)) {
+            throw "Downloaded llama.cpp runtime has an unsupported or unrecognized version (minimum build b13097). The existing runtime was not replaced."
         }
         [IO.File]::WriteAllText(
             (Join-Path $stagingDir "runtime-backend.txt"),

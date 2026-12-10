@@ -9,6 +9,17 @@ import unicodedata
 _EDGE_PUNCTUATION = " \t\r\n.,!?;:。！？、…-—–|/\\()[]{}\"'«»"
 
 
+def has_translatable_content(text: str) -> bool:
+    alnum_characters = [character for character in text if character.isalnum()]
+    if len(alnum_characters) >= 2:
+        return True
+    if len(alnum_characters) != 1:
+        return False
+
+    name = unicodedata.name(alnum_characters[0], "")
+    return name.startswith(("CJK UNIFIED IDEOGRAPH-", "CJK COMPATIBILITY IDEOGRAPH-"))
+
+
 def normalize_for_comparison(text: str) -> str:
     normalized = unicodedata.normalize("NFKC", text).casefold()
     return "".join(character for character in normalized if character.isalnum())

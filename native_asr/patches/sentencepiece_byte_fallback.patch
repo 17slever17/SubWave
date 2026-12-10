@@ -1,0 +1,39 @@
+diff --git a/src/transcribe-tokenizer.cpp b/src/transcribe-tokenizer.cpp
+--- a/src/transcribe-tokenizer.cpp
++++ b/src/transcribe-tokenizer.cpp
+@@ -12,6 +12,7 @@
+ // and surfaced as TRANSCRIBE_ERR_GGUF, not silently ignored. The
+ // helpers in transcribe-meta.h provide the KvResult tri-state that
+ // makes this distinction observable.
++#include "sentencepiece_byte_fallback.h"
+ 
+ #include "transcribe-tokenizer.h"
+ 
+@@ -204,6 +205,7 @@ std::string decode_sentencepiece(const std::vector<std::string> & tokens, const int * ids, int n) {
+ 
+     std::string out;
+     out.reserve(static_cast<size_t>(n) * 4);
++    std::string byte_run;
+     for (int i = 0; i < n; ++i) {
+         const int id = ids[i];
+         if (id < 0 || static_cast<size_t>(id) >= tokens.size()) {
+@@ -212,9 +214,10 @@ std::string decode_sentencepiece(const std::vector<std::string> & tokens, const int * ids, int n) {
+         const std::string & p    = tokens[static_cast<size_t>(id)];
+         const int           byte = try_byte_fallback(p);
+         if (byte >= 0) {
+-            out.push_back(static_cast<char>(byte));
++            byte_run.push_back(static_cast<char>(byte));
+             continue;
+         }
++        rt_asr::flush_byte_fallback(out, byte_run);
+         size_t j = 0;
+         while (j < p.size()) {
+             if (j + k_sp_space_len <= p.size() && std::memcmp(p.data() + j, k_sp_space, k_sp_space_len) == 0) {
+@@ -226,6 +229,7 @@ std::string decode_sentencepiece(const std::vector<std::string> & tokens, const int * ids, int n) {
+             }
+         }
+     }
++    rt_asr::flush_byte_fallback(out, byte_run);
+     return out;
+ }
+ 

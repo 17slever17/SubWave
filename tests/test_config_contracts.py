@@ -10,6 +10,7 @@ import yaml
 
 from configs.settings import Config, load_config
 from server.config_service import ConfigService
+from services.stt.models import LEGACY_GIGAAM_V3_ID
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +23,29 @@ def nested_keys(value):
 
 
 class ConfigSchemaContractTests(unittest.TestCase):
+    def test_legacy_stt_selection_migrates_without_disturbing_other_settings(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "config.yaml"
+            original = {"language": "ru", "stt": {"sherpa_model_id": LEGACY_GIGAAM_V3_ID,
+                        "sherpa_onnx_provider": "cuda", "chunk_size_ms": 120},
+                        "custom": {"keep": "value"}}
+            path.write_text(yaml.safe_dump(original), encoding="utf-8")
+            service = ConfigService(path)
+            loaded = service.read()
+            self.assertEqual(loaded["stt"]["sherpa_model_id"], "auto")
+            self.assertEqual(loaded["stt"]["sherpa_onnx_provider"], "cuda")
+            self.assertEqual(loaded["stt"]["chunk_size_ms"], 120)
+            self.assertEqual(loaded["custom"], {"keep": "value"})
+            self.assertEqual(yaml.safe_load(path.read_text(encoding="utf-8")), original)
+            self.assertEqual(load_config(str(path)).stt.sherpa_model_id, "auto")
+            preview = service.preview_patch({"stt": {"sherpa_model_id": LEGACY_GIGAAM_V3_ID}})
+            self.assertEqual(preview["stt"]["sherpa_model_id"], "auto")
+            saved = service.patch({"stt": {"sherpa_model_id": LEGACY_GIGAAM_V3_ID}})
+            self.assertEqual(saved["stt"]["sherpa_model_id"], "auto")
+            self.assertEqual(saved["custom"], {"keep": "value"})
+            other = "  unrelated-model  "
+            self.assertEqual(service.patch({"stt": {"sherpa_model_id": other}})["stt"]["sherpa_model_id"], other)
+
     def test_current_and_reset_yaml_match_runtime_schema(self):
         expected = nested_keys(asdict(Config()))
         for filename in ("config.yaml", "config.reset.yaml"):

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from configs.model_catalog import compatible_translation_models
+
 PRESETS: list[dict[str, Any]] = [
     {
         "id": "max",
@@ -66,10 +68,10 @@ PRESETS: list[dict[str, Any]] = [
                 "sherpa_onnx_provider": "cpu",
             },
             "translation": {
-                "model_path": "models/translate_gemma4_sub-E2B-Q4_K_XL.gguf",
+                "model_path": "models/translate-plamo-3-sub-0.8b-Q4_K_M.gguf",
                 "device": "cpu",
                 "n_gpu_layers": 0,
-                "mtp_enabled": True,
+                "mtp_enabled": False,
                 "mtp_model_path": "auto",
                 "mtp_n": 1,
                 "n_ctx": 1024,
@@ -90,3 +92,26 @@ def get_preset(preset_id: str) -> dict[str, Any] | None:
         if preset["id"] == preset_id:
             return preset
     return None
+
+
+def resolve_preset(preset: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    if preset["id"] != "potato":
+        return preset
+    translation = config.get("translation", {})
+    compatible = {
+        model["value"] for model in compatible_translation_models(
+            str(config.get("language", "")), str(translation.get("target_language", ""))
+        )
+    }
+    patch = preset["patch"]
+    potato_translation = patch["translation"]
+    fallback = get_preset("medium")["patch"]["translation"]["model_path"]
+    if potato_translation["model_path"] in compatible or fallback not in compatible:
+        return preset
+    return {
+        **preset,
+        "patch": {
+            **patch,
+            "translation": {**potato_translation, "model_path": fallback},
+        },
+    }

@@ -5,15 +5,21 @@
         return;
     }
 
-    const BRIDGE_BASE = 'http://127.0.0.1:8765';
-    const STATUS_URL = `${BRIDGE_BASE}/overlay_status`;
-    const SUBTITLES_URL = `${BRIDGE_BASE}/overlay_subtitles`;
     const TAB_ID_KEY = `realtime_translator_tab_id:${window.location.hostname}`;
+
+    function isBilibiliVideo() {
+        return window.location.hostname === 'www.bilibili.com'
+            && window.location.protocol === 'https:'
+            && window.location.pathname.startsWith('/video/');
+    }
 
     let isCapturing = false;
     let webuiAvailable = false;
     let backendConnected = false;
     let runtimeState = 'unavailable';
+    let browserBridgePort = null;
+    let bridgeRevision = 0;
+    let captureStateReceived = false;
     let tabId = sessionStorage.getItem(TAB_ID_KEY);
     let lastSubtitleSeq = -1;
     let lastMode = 'desktop';
@@ -171,6 +177,20 @@
 
     function mountAudioButton() {
         const hostname = window.location.hostname;
+        if (hostname === 'live.bilibili.com' || hostname === 'www.bilibili.com') {
+            const player = getPlayerContainer();
+            if (player) {
+                if (window.getComputedStyle(player).position === 'static') player.style.position = 'relative';
+                if (audioButton.parentElement !== player) player.appendChild(audioButton);
+                audioButton.style.position = 'absolute';
+                audioButton.style.inset = '12px 12px auto auto';
+                audioButton.style.zIndex = '1001';
+                audioButton.style.margin = '0';
+            } else if (audioButton.isConnected) {
+                audioButton.remove();
+            }
+            return;
+        }
         if (hostname.includes('youtube') || hostname === 'youtu.be') {
             const buttons = document.querySelector('ytd-masthead #buttons, #masthead-container #buttons');
             if (buttons?.parentElement) {
@@ -310,6 +330,22 @@
 
     function getPlayerContainer() {
         const host = window.location.hostname;
+        if (host === 'www.bilibili.com') {
+            if (!isBilibiliVideo()) return null;
+            const player = document.querySelector('#playerWrap #bilibili-player .bpx-player-container')
+                || document.querySelector('#playerWrap #bilibili-player');
+            const fullscreen = document.fullscreenElement;
+            if (player instanceof HTMLElement && fullscreen instanceof HTMLElement
+                && !(fullscreen instanceof HTMLVideoElement) && player.contains(fullscreen)) {
+                return fullscreen;
+            }
+            return player instanceof HTMLElement ? player : null;
+        }
+        if (host === 'live.bilibili.com') {
+            const player = document.querySelector('#player-ctnr .player-section #live-player-ctnr #live-player.live-player-mounter')
+                || document.querySelector('#player-ctnr .player-section #live-player-ctnr');
+            return player instanceof HTMLElement ? player : null;
+        }
         if (host.includes('youtube') || host === 'youtu.be') {
             const moviePlayer = document.querySelector('#movie_player');
             const fullscreenElement = document.fullscreenElement;
@@ -530,7 +566,7 @@
 
     function renderPageOverlay(payload) {
         ensurePageOverlay();
-        if (!payload || payload.mode !== 'browser' || !isCapturing || !payload.translation) {
+        if (!payload || payload.mode !== 'browser' || !isCapturing || !backendConnected || !browserBridgePort || !payload.translation) {
             setPageOverlayVisible(false);
             return;
         }
@@ -570,7 +606,7 @@
     }
 
     async function reportStatus() {
-        if (!isCapturing || !backendConnected) {
+        if (!isCapturing || !backendConnected || !browserBridgePort) {
             return;
         }
         const payload = {
@@ -585,7 +621,7 @@
         };
 
         try {
-            await fetch(STATUS_URL, {
+            await fetch(`http://127.0.0.1:${browserBridgePort}/overlay_status`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload),
@@ -595,16 +631,19 @@
     }
 
     async function pullSubtitles(force = false) {
-        if (!isCapturing || !backendConnected) {
+        if (!isCapturing || !backendConnected || !browserBridgePort) {
             return;
         }
+        const revision = bridgeRevision;
+        const base = `http://127.0.0.1:${browserBridgePort}/overlay_subtitles`;
         try {
-            const url = force ? `${SUBTITLES_URL}?ts=${Date.now()}` : SUBTITLES_URL;
+            const url = force ? `${base}?ts=${Date.now()}` : base;
             const response = await fetch(url, { cache: 'no-store' });
-            if (!response.ok) {
+            if (!response.ok || revision !== bridgeRevision) {
                 return;
             }
             const payload = await response.json();
+            if (revision !== bridgeRevision) return;
             lastMode = payload.mode || 'desktop';
             if (lastMode !== 'browser') {
                 setPageOverlayVisible(false);
@@ -732,15 +771,43 @@
     observer.observe(document.documentElement, { childList: true, subtree: true });
 
     document.addEventListener('fullscreenchange', () => {
+        if (isBilibiliVideo()) mountAudioButton();
         attachOverlayToPlayer();
         if (latestSubtitlePayload) {
             renderPageOverlay(latestSubtitlePayload);
         }
     });
 
+    if (window.location.hostname === 'live.bilibili.com' || window.location.hostname === 'www.bilibili.com') {
+        window.addEventListener('resize', () => attachOverlayToPlayer());
+    }
+
+    function applyCaptureState(message) {
+        const port = message?.browserBridgePort;
+        const nextPort = Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+        const nextActive = Boolean(message?.active);
+        const nextConnected = Boolean(message?.backendConnected);
+        if (nextPort !== browserBridgePort || nextActive !== isCapturing || nextConnected !== backendConnected) {
+            bridgeRevision += 1;
+            latestSubtitlePayload = null;
+            lastSubtitleSeq = -1;
+            setPageOverlayVisible(false);
+        }
+        browserBridgePort = nextPort;
+        isCapturing = nextActive;
+        webuiAvailable = Boolean(message?.webuiAvailable);
+        backendConnected = nextConnected;
+        runtimeState = String(message?.runtimeState || 'unavailable');
+    }
+
     chrome.runtime.onMessage.addListener(message => {
         if (message?.type !== 'CAPTURE_STATE') {
             if (message?.type === 'BACKEND_STATE') {
+                if (backendConnected !== Boolean(message.connected)) {
+                    bridgeRevision += 1;
+                    latestSubtitlePayload = null;
+                    lastSubtitleSeq = -1;
+                }
                 backendConnected = Boolean(message.connected);
                 styleAudioButton();
                 if (isCapturing && backendConnected) {
@@ -752,10 +819,8 @@
             }
             return;
         }
-        isCapturing = Boolean(message.active);
-        webuiAvailable = Boolean(message.webuiAvailable);
-        backendConnected = Boolean(message.backendConnected);
-        runtimeState = String(message.runtimeState || 'unavailable');
+        captureStateReceived = true;
+        applyCaptureState(message);
         styleAudioButton();
         if (isCapturing && backendConnected) {
             reportStatus().catch(() => {});
@@ -774,10 +839,8 @@
 
     chrome.runtime.sendMessage({ type: 'GET_CAPTURE_STATE' })
         .then(response => {
-            isCapturing = Boolean(response?.active);
-            webuiAvailable = Boolean(response?.webuiAvailable);
-            backendConnected = Boolean(response?.backendConnected);
-            runtimeState = String(response?.runtimeState || 'unavailable');
+            if (captureStateReceived) return;
+            applyCaptureState(response);
             styleAudioButton();
             if (isCapturing && backendConnected) {
                 reportStatus().catch(() => {});

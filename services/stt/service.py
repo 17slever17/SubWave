@@ -27,12 +27,15 @@ from services.stt.audio import (  # noqa: E402
 )
 from services.filters.denoise import build_denoiser, build_stt_denoiser
 from services.runtime.paths import resolve_runtime_path
+from services.runtime.asr_warmup import clear_pending, is_pending
 from services.runtime.events import emit_runtime_event
 from services.stt.models import create_recognizer, get_sherpa_model, resolve_model_files
+from services.stt.native_backend import NativeASRBackend, NativeASRError
 from services.vad.ten import TenVadEndpointDetector
 from services.vad.firered import FireRedVadEndpointDetector
 from services.filters.text import (
     cap_repeated_token_sequences,
+    has_translatable_content,
     normalize_for_comparison,
     text_preview,
 )
@@ -62,34 +65,8 @@ def clean_text(text: str) -> str:
     return text
 
 
-def is_meaningful_text(
-    text: str,
-    min_words: int = 2,
-    min_alnum_chars: int = 6,
-    min_single_word_chars: int = 3,
-) -> bool:
-    if not text:
-        return False
-
-    # 1. Считаем буквенно-цифровые символы (Unicode-safe)
-    alnum_count = sum(ch.isalnum() for ch in text)
-
-    # 2. Проверка на CJK (Японский: Hiragana, Katakana, Kanji; Китайский; Корейский)
-    # Диапазоны: \u3040-\u30ff (кана), \u4e00-\u9faf (иероглифы), \uac00-\ud7af (хангыль)
-    is_cjk = bool(re.search(r"[\u3040-\u30ff\u4e00-\u9faf\uac00-\ud7af]", text))
-
-    if is_cjk:
-        # В CJK один иероглиф — это часто целое слово. 
-        # Порог в 6 символов избыточен, достаточно 2 символов для смысла.
-        # Логика min_words игнорируется, так как разделителей-пробелов нет.
-        return alnum_count >= 2
-
-    # 3. Стандартная логика для языков с пробелами (RU, EN и т.д.)
-    words = [w for w in re.split(r"\s+", text) if any(ch.isalnum() for ch in w)]
-    if len(words) == 1:
-        return alnum_count >= min_single_word_chars
-
-    return alnum_count >= min_alnum_chars and len(words) >= min_words
+def is_meaningful_text(text: str) -> bool:
+    return has_translatable_content(text)
 
 
 class STTService:
@@ -245,7 +222,18 @@ class STTService:
 
         self._sherpa_recognizer = None
         self._sherpa_online = False
-        self._init_sherpa_onnx_model()
+        self._sherpa_model_spec = None
+        self._native_backend: NativeASRBackend | None = None
+        self._active_asr_backend = "sherpa"
+        self._closed = False
+        try:
+            self._init_sherpa_onnx_model()
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                logger.exception("Failed to clean up STT backend after initialization failure")
+            raise
 
     def _init_endpoint_detectors(self) -> None:
         if not self.end_vad_enabled or self.end_vad_backend not in {"ten", "firered"}:
@@ -356,6 +344,54 @@ class STTService:
         return self._endpoint_detectors.get(max(0, silence_ms))
 
     def _init_sherpa_onnx_model(self) -> None:
+        spec = get_sherpa_model(
+            self.sherpa_model_id,
+            self.lang,
+            provider=self.sherpa_onnx_provider,
+        )
+        self._sherpa_model_spec = spec
+        self._resolved_sherpa_model_id = spec.model_id
+        backend = str(getattr(spec, "backend", "sherpa")).strip().lower()
+        if backend not in {"sherpa", "transcribe_cpp"}:
+            raise ValueError(f"Unsupported STT backend in model spec: {backend!r}")
+        self._active_asr_backend = backend
+        if (
+            backend == "transcribe_cpp"
+            and self.sherpa_onnx_provider.strip().lower() != "cpu"
+        ):
+            raise RuntimeError(
+                f"Native ASR backend {backend!r} supports CPU only; "
+                f"requested provider={self.sherpa_onnx_provider!r}"
+            )
+        models_root = resolve_runtime_path("models")
+        if models_root is None:
+            raise FileNotFoundError("Models directory could not be resolved")
+        files = resolve_model_files(spec, models_root)
+
+        if backend == "transcribe_cpp":
+            model_path = files.get("model")
+            if not model_path:
+                raise FileNotFoundError(
+                    f"Native ASR model path was not resolved for {spec.model_id!r}"
+                )
+            self._native_backend = NativeASRBackend(
+                engine=backend,
+                model_path=model_path,
+                threads=self.sherpa_onnx_num_threads,
+                device="cpu",
+                language=(getattr(spec, "prompt_language", "") or self.lang),
+                sample_rate=self.sampling_rate,
+                project_root=root_dir,
+            )
+            self._warmup_if_pending(Path(model_path), spec.model_id)
+            logger.info(
+                "STT initialization complete. backend=%s model=%s threads=%s",
+                backend,
+                spec.model_id,
+                self.sherpa_onnx_num_threads,
+            )
+            return
+
         try:
             import sherpa_onnx
         except ImportError as exc:
@@ -363,12 +399,6 @@ class STTService:
                 "sherpa-onnx backend requires the 'sherpa-onnx' package"
             ) from exc
 
-        spec = get_sherpa_model(self.sherpa_model_id, self.lang)
-        self._resolved_sherpa_model_id = spec.model_id
-        models_root = resolve_runtime_path("models")
-        if models_root is None:
-            raise FileNotFoundError("Models directory could not be resolved")
-        files = resolve_model_files(spec, models_root)
         logger.info(
             "Loading sherpa-onnx model=%s architecture=%s provider=%s threads=%s language=%s blank_penalty=%s",
             spec.model_id,
@@ -391,7 +421,27 @@ class STTService:
             sample_rate=self.sampling_rate,
             blank_penalty=self.sherpa_blank_penalty,
         )
+        self._warmup_if_pending(models_root / spec.model_id, spec.model_id)
         logger.info("STT initialization complete. backend=sherpa_onnx")
+
+    def _warmup_if_pending(self, location: Path, model_id: str) -> None:
+        if not is_pending(location, model_id):
+            return
+        logger.info("Warming up newly installed ASR model: %s", model_id)
+        try:
+            self._transcribe_selected_backend(np.zeros(max(1, self.sampling_rate), dtype=np.float32))
+        except (NativeASRError, OSError):
+            if self._native_backend is not None:
+                # NativeASRError covers both recoverable replies and fatal worker exits.
+                logger.exception("ASR warmup failed; native worker may be unusable, startup failed")
+                raise
+            logger.warning("ASR warmup failed; will retry on next startup", exc_info=True)
+            return
+        except Exception:
+            logger.warning("ASR warmup failed; will retry on next startup", exc_info=True)
+            return
+        logger.info("ASR warmup complete: %s", model_id)
+        clear_pending(location)
 
     def _drain_pcm_batch(self) -> np.ndarray:
         max_chunks = max(1, self.process_batch_ms // self.chunk_size_ms)
@@ -403,15 +453,19 @@ class STTService:
                 pcm_chunk = self.pcm_buffer.get_nowait()
             except Empty:
                 break
+            if getattr(pcm_chunk, "discontinuity", False):
+                chunks.clear()
+                self._pcm_discontinuity_detected = True
             if (
                 self.max_pcm_backlog_s > 0
                 and now - pcm_chunk.timestamp > self.max_pcm_backlog_s
             ):
                 stale_chunks += 1
+                chunks.clear()
+                self._pcm_discontinuity_detected = True
                 continue
             chunks.append(pcm_chunk.samples)
         if stale_chunks:
-            self._pcm_discontinuity_detected = True
             logger.warning(
                 "Dropped %s stale PCM chunks to restore realtime audio "
                 "(max_backlog=%.2fs)",
@@ -451,8 +505,8 @@ class STTService:
         if audio_window.size == 0:
             return TranscriptionResult("")
 
-        # Keep one owned float32 buffer for both the debug WAV and Sherpa. This
-        # makes the recording an exact replay of the samples accepted by STT.
+        # Keep one owned float32 buffer for the debug WAV and selected ASR backend.
+        # This makes the recording an exact replay of the samples accepted by STT.
         samples = np.array(audio_window, dtype=np.float32, order="C", copy=True)
         input_hash = self._audio_sha256(samples)
         debug_path = self._save_debug_stt_window(samples)
@@ -470,7 +524,7 @@ class STTService:
             vad_hash = self._audio_sha256(vad_samples)
             vad_path = debug_path.with_name(f"{debug_path.stem}_vad.wav")
             self._write_verified_float_wav(vad_path, vad_samples)
-        result = self._transcribe_sherpa_onnx(samples)
+        result = self._transcribe_selected_backend(samples)
         output_hash = self._audio_sha256(samples)
         if output_hash != input_hash:
             logger.error(
@@ -642,11 +696,34 @@ class STTService:
             return TranscriptionResult("")
 
         stream = self._sherpa_recognizer.create_stream()
+        if self._sherpa_online and self._sherpa_model_spec is not None:
+            prompt_language = self._sherpa_model_spec.prompt_language
+            if prompt_language:
+                try:
+                    stream.set_option("language", prompt_language)
+                except Exception:
+                    logger.warning(
+                        "Streaming STT model does not support language hint=%s",
+                        prompt_language,
+                    )
         stream.accept_waveform(
             self.sampling_rate,
             audio_window,
         )
         if self._sherpa_online:
+            tail_padding_ms = (
+                self._sherpa_model_spec.tail_padding_ms
+                if self._sherpa_model_spec is not None
+                else 0
+            )
+            if tail_padding_ms > 0:
+                stream.accept_waveform(
+                    self.sampling_rate,
+                    np.zeros(
+                        max(1, round(self.sampling_rate * tail_padding_ms / 1000)),
+                        dtype=np.float32,
+                    ),
+                )
             stream.input_finished()
             while self._sherpa_recognizer.is_ready(stream):
                 self._sherpa_recognizer.decode_stream(stream)
@@ -659,6 +736,15 @@ class STTService:
         )
         text = clean_text(result if isinstance(result, str) else getattr(result, "text", ""))
         return TranscriptionResult(text=text)
+
+    def _transcribe_selected_backend(self, audio_window: np.ndarray) -> TranscriptionResult:
+        native_backend = getattr(self, "_native_backend", None)
+        if native_backend is None:
+            if getattr(self, "_active_asr_backend", "sherpa") != "sherpa":
+                raise NativeASRError("Selected native ASR backend is unavailable or closed")
+            return self._transcribe_sherpa_onnx(audio_window)
+        text = native_backend.transcribe(audio_window)
+        return TranscriptionResult(text=clean_text(text))
 
     def _transcription_rejection_reason(self, result: TranscriptionResult) -> str | None:
         normalized = normalize_for_comparison(result.text)
@@ -766,6 +852,95 @@ class STTService:
         peak_rms = float(np.max(rms, initial=0.0))
         return active_ratio >= self.speech_activity_min_ratio or peak_rms >= (self.speech_activity_rms_threshold * 2.0)
 
+    def _energy_speech_bounds(self, audio_window: np.ndarray) -> tuple[int, int] | None:
+        samples = np.asarray(audio_window, dtype=np.float32).reshape(-1)
+        if samples.size == 0:
+            return None
+
+        frame_samples = max(
+            1,
+            int(self.end_vad_frame_ms * self.sampling_rate / 1000),
+        )
+        full_samples = (samples.size // frame_samples) * frame_samples
+        rms_parts: list[np.ndarray] = []
+        if full_samples:
+            frames = samples[:full_samples].reshape(-1, frame_samples)
+            rms_parts.append(
+                np.sqrt(np.mean(np.square(frames, dtype=np.float32), axis=1))
+            )
+        if full_samples < samples.size:
+            tail = samples[full_samples:]
+            rms_parts.append(
+                np.asarray(
+                    [np.sqrt(np.mean(np.square(tail, dtype=np.float32)))],
+                    dtype=np.float32,
+                )
+            )
+        frame_rms = np.concatenate(rms_parts)
+        threshold = min(
+            self.speech_activity_rms_threshold,
+            self.end_vad_rms_threshold,
+        )
+        active_frames = np.flatnonzero(frame_rms >= threshold)
+        if active_frames.size == 0:
+            return None
+        start = int(active_frames[0]) * frame_samples
+        end = min(samples.size, (int(active_frames[-1]) + 1) * frame_samples)
+        return start, end
+
+    def _speech_start_sample(
+        self,
+        audio_window: np.ndarray,
+        detector_window_offset: int = 0,
+    ) -> int | None:
+        endpoint_detectors = list(
+            getattr(self, "_endpoint_detectors", {}).values()
+        )
+        fire_red_detector = getattr(self, "_firered_vad_detector", None)
+        if fire_red_detector is not None:
+            semantic_detectors = [fire_red_detector]
+        elif getattr(self, "end_vad_backend", None) == "ten":
+            semantic_detectors = endpoint_detectors
+        else:
+            semantic_detectors = []
+        semantic_starts = []
+        for detector in semantic_detectors:
+            start = getattr(detector, "first_speech_start_sample_index", None)
+            if start is not None:
+                semantic_starts.append(int(start))
+        if semantic_starts:
+            local_start = min(semantic_starts) - detector_window_offset
+            return min(audio_window.size, max(0, local_start))
+        if any(
+            hasattr(detector, "first_speech_start_sample_index")
+            for detector in semantic_detectors
+        ):
+            return None
+        bounds = self._energy_speech_bounds(audio_window)
+        return bounds[0] if bounds is not None else None
+
+    def _trim_speech_window(
+        self,
+        audio_window: np.ndarray,
+        speech_start_sample: int | None,
+        speech_end_sample: int | None = None,
+    ) -> np.ndarray:
+        if audio_window.size == 0:
+            return audio_window
+        padding_samples = max(1, int(0.1 * self.sampling_rate))
+        if speech_start_sample is None:
+            speech_start_sample = 0
+        start = max(0, int(speech_start_sample) - padding_samples)
+
+        if speech_end_sample is None:
+            bounds = self._energy_speech_bounds(audio_window)
+            speech_end_sample = bounds[1] if bounds is not None else audio_window.size
+        end = min(
+            audio_window.size,
+            max(start + 1, int(speech_end_sample) + padding_samples),
+        )
+        return audio_window[start:end].copy()
+
     async def _confirm_firered_endpoint(
         self,
         window_audio: np.ndarray,
@@ -808,6 +983,7 @@ class STTService:
         window_audio: np.ndarray,
         endpoint_detector: object | None,
         use_exact_endpoint: bool,
+        detector_window_offset: int = 0,
     ) -> tuple[np.ndarray, np.ndarray]:
         if not use_exact_endpoint or endpoint_detector is None:
             return window_audio, np.empty(0, dtype=np.float32)
@@ -822,7 +998,7 @@ class STTService:
 
         split_at = min(
             window_audio.size,
-            max(1, int(endpoint_sample_index)),
+            max(1, int(endpoint_sample_index) - detector_window_offset),
         )
         return window_audio[:split_at], window_audio[split_at:]
 
@@ -832,7 +1008,7 @@ class STTService:
         endpoint_detector: object | None,
     ) -> bool:
         if (
-            self.end_vad_backend == "firered"
+            self.end_vad_backend in {"firered", "ten"}
             and endpoint_detector is not None
         ):
             speech_elapsed_samples = int(
@@ -968,6 +1144,16 @@ class STTService:
                 break
         logger.info("[FIX:runtime-pause] STT %s; models remain loaded", "paused" if paused else "resumed")
 
+    def close(self) -> None:
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        self._stop_audio = True
+        native_backend = getattr(self, "_native_backend", None)
+        self._native_backend = None
+        if native_backend is not None:
+            native_backend.close()
+
     @property
     def is_paused(self) -> bool:
         return self._paused
@@ -984,6 +1170,10 @@ class STTService:
             and self.audio_source.device_id is None
         ):
             logger.error("No valid audio source configured. Cannot start STT stream.")
+            try:
+                await asyncio.to_thread(self.close)
+            except Exception:
+                logger.exception("Failed to close the STT backend after audio source validation")
             return
 
         self._stop_audio = False
@@ -995,6 +1185,12 @@ class STTService:
         samples_at_last_vad_check = 0
         overlap_samples = int(self.window_overlap_s * self.sampling_rate)
         max_window_samples = self._max_audio_window_samples()
+        detector_window_offset = 0
+
+        def reset_endpoint_timeline(retained_audio: np.ndarray | None = None) -> None:
+            nonlocal detector_window_offset
+            self._reset_endpoint_detectors(retained_audio)
+            detector_window_offset = 0
 
         try:
             while True:
@@ -1002,7 +1198,7 @@ class STTService:
                     self._raise_if_audio_source_stopped(producer_task)
                     if self._paused:
                         window_audio = np.array([], dtype=np.float32)
-                        self._reset_endpoint_detectors()
+                        reset_endpoint_timeline()
                         last_emit_time = time.time()
                         while True:
                             try:
@@ -1021,7 +1217,7 @@ class STTService:
                         last_reported_drops = self.pcm_buffer.dropped_chunks
                         window_audio = np.array([], dtype=np.float32)
                         samples_at_last_vad_check = 0
-                        self._reset_endpoint_detectors()
+                        reset_endpoint_timeline()
                         last_emit_time = time.time()
 
                     pcm_batch = self._drain_pcm_batch()
@@ -1029,7 +1225,7 @@ class STTService:
                         self._pcm_discontinuity_detected = False
                         window_audio = np.array([], dtype=np.float32)
                         samples_at_last_vad_check = 0
-                        self._reset_endpoint_detectors()
+                        reset_endpoint_timeline()
                         last_emit_time = time.time()
                     self._accept_endpoint_audio(pcm_batch)
                     if window_audio.size == 0:
@@ -1038,16 +1234,28 @@ class STTService:
                         window_audio = np.concatenate([window_audio, pcm_batch], axis=0)
 
                     if window_audio.size > max_window_samples:
+                        trimmed_samples = window_audio.size - max_window_samples
                         window_audio = window_audio[-max_window_samples:]
+                        detector_window_offset += trimmed_samples
                         samples_at_last_vad_check = min(samples_at_last_vad_check, window_audio.size)
 
                     wall_duration_s = time.time() - last_emit_time
                     audio_duration_s = self._audio_duration_s(window_audio)
-                    reached_time_limit = audio_duration_s >= self.max_phrase_s
+                    speech_start_sample = self._speech_start_sample(
+                        window_audio,
+                        detector_window_offset,
+                    )
+                    speech_duration_s = (
+                        self._audio_duration_s(window_audio[speech_start_sample:])
+                        if speech_start_sample is not None
+                        else 0.0
+                    )
+                    reached_time_limit = speech_duration_s >= self.max_phrase_s
                     has_phrase_end = False
-                    use_exact_firered_endpoint = False
+                    use_exact_endpoint = False
                     forced_split_sample: int | None = None
-                    endpoint_detector = self._active_endpoint_detector(audio_duration_s)
+                    confirmed_silence_end_sample: int | None = None
+                    endpoint_detector = self._active_endpoint_detector(speech_duration_s)
                     if endpoint_detector is not None:
                         if (
                             self.end_vad_backend == "firered"
@@ -1064,67 +1272,184 @@ class STTService:
                             )
                         has_phrase_end = (
                             self._minimum_endpoint_interval_reached(
-                                audio_duration_s,
+                                speech_duration_s,
                                 endpoint_detector,
                             )
                             and endpoint_candidate
                         )
                         if (
                             has_phrase_end
-                            and not reached_time_limit
-                            and self.end_vad_backend == "firered"
+                            and self.end_vad_backend == "ten"
+                            and getattr(endpoint_detector, "endpoint_sample_index", None)
+                            is not None
                         ):
-                            use_exact_firered_endpoint = (
+                            use_exact_endpoint = True
+                        if has_phrase_end and self.end_vad_backend == "firered":
+                            is_rms_recheck = (
+                                self._firered_rms_recheck_generation is not None
+                            )
+                            use_exact_endpoint = (
                                 endpoint_detector.endpoint_pending
-                                and self._firered_rms_recheck_generation is None
+                                and not is_rms_recheck
+                                and getattr(endpoint_detector, "endpoint_sample_index", None)
+                                is not None
                             )
-                            has_phrase_end = await self._confirm_firered_endpoint(
-                                window_audio,
-                                audio_duration_s,
-                            )
-                            if not has_phrase_end:
-                                endpoint_detector.reject_endpoint()
-                                self._firered_rms_recheck_generation = (
-                                    endpoint_detector.speech_generation
+                            if not reached_time_limit or not use_exact_endpoint:
+                                has_phrase_end = await self._confirm_firered_endpoint(
+                                    window_audio,
+                                    speech_duration_s,
                                 )
-                            else:
-                                self._firered_rms_recheck_generation = None
+                                if not has_phrase_end:
+                                    endpoint_detector.reject_endpoint()
+                                    self._firered_rms_recheck_generation = (
+                                        endpoint_detector.speech_generation
+                                    )
+                                else:
+                                    self._firered_rms_recheck_generation = None
                     else:
+                        vad_duration_s = (
+                            speech_duration_s
+                            if speech_start_sample is not None
+                            else audio_duration_s
+                        )
                         should_check_vad = (
-                            audio_duration_s >= self.process_interval_s
+                            vad_duration_s >= self.process_interval_s
                             and window_audio.size - samples_at_last_vad_check >= self._vad_check_samples
                         )
                         if should_check_vad and not reached_time_limit:
                             silence_ms = (
                                 self.long_phrase_end_vad_silence_ms
-                                if audio_duration_s >= self.long_phrase_after_s
+                                if speech_duration_s >= self.long_phrase_after_s
                                 else self.end_vad_silence_ms
                             )
                             vad_context_samples = self._vad_context_sample_count(silence_ms)
                             vad_raw = window_audio[-vad_context_samples:].copy()
                             vad_audio = await asyncio.to_thread(self._enhance_audio_window, vad_raw)
-                            has_phrase_end = self._has_trailing_silence(vad_audio, audio_duration_s)
+                            has_phrase_end = self._has_trailing_silence(vad_audio, speech_duration_s)
+                            if has_phrase_end:
+                                raw_bounds = self._energy_speech_bounds(window_audio)
+                                if raw_bounds is None or raw_bounds[1] >= window_audio.size:
+                                    vad_bounds = self._energy_speech_bounds(vad_audio)
+                                    if vad_bounds is not None:
+                                        vad_window_start = max(
+                                            0,
+                                            window_audio.size - vad_raw.size,
+                                        )
+                                        confirmed_silence_end_sample = (
+                                            vad_window_start + vad_bounds[1]
+                                        )
                             samples_at_last_vad_check = window_audio.size
-                    if reached_time_limit or has_phrase_end:
-                        if reached_time_limit and not has_phrase_end:
-                            forced_split_sample = (
-                                await self._find_forced_split_sample(
-                                    window_audio,
-                                )
+                    forced_split_sample: int | None = None
+                    padding_samples = max(1, int(0.1 * self.sampling_rate))
+                    if reached_time_limit and not has_phrase_end:
+                        forced_split_sample = await self._find_forced_split_sample(
+                            window_audio,
+                        )
+                        if window_audio.size - forced_split_sample < padding_samples:
+                            continue
+                    if has_phrase_end:
+                        confirmed_end_sample = None
+                        if use_exact_endpoint and endpoint_detector is not None:
+                            endpoint_sample_index = getattr(
+                                endpoint_detector,
+                                "endpoint_sample_index",
+                                None,
                             )
+                            if endpoint_sample_index is not None:
+                                confirmed_end_sample = (
+                                    int(endpoint_sample_index) - detector_window_offset
+                                )
+                        if (
+                            confirmed_end_sample is None
+                            and confirmed_silence_end_sample is not None
+                        ):
+                            confirmed_end_sample = confirmed_silence_end_sample
+                        if confirmed_end_sample is None:
+                            bounds = self._energy_speech_bounds(window_audio)
+                            if bounds is not None and bounds[1] < window_audio.size:
+                                confirmed_end_sample = bounds[1]
+                        if confirmed_end_sample is None:
+                            candidate_vad_audio = await asyncio.to_thread(
+                                self._enhance_audio_window,
+                                window_audio,
+                            )
+                            candidate_vad_bounds = self._energy_speech_bounds(
+                                candidate_vad_audio,
+                            )
+                            if candidate_vad_bounds is not None:
+                                confirmed_end_sample = candidate_vad_bounds[1]
+                                confirmed_silence_end_sample = confirmed_end_sample
+                        if confirmed_end_sample is None:
+                            logger.debug(
+                                "Confirmed endpoint had no locatable speech boundary; "
+                                "dropping the undecodable candidate",
+                            )
+                            context_samples = max(1, int(0.1 * self.sampling_rate))
+                            window_audio = window_audio[-context_samples:].copy()
+                            samples_at_last_vad_check = window_audio.size
+                            reset_endpoint_timeline(window_audio)
+                            last_emit_time = time.time()
+                            continue
+                        if window_audio.size - int(confirmed_end_sample) < padding_samples:
+                            continue
+                    if reached_time_limit or has_phrase_end:
+                        speech_end_sample: int | None = None
+                        trim_source = window_audio
+                        if reached_time_limit and not has_phrase_end:
+                            assert forced_split_sample is not None
                             decode_window = window_audio[:forced_split_sample]
                             endpoint_remainder = window_audio[
                                 forced_split_sample:
                             ]
+                            speech_end_sample = forced_split_sample
+                            trim_source = window_audio[
+                                : min(
+                                    window_audio.size,
+                                    forced_split_sample + padding_samples,
+                                )
+                            ]
                         else:
-                            decode_window, endpoint_remainder = (
-                                self._split_at_firered_endpoint(
-                                window_audio,
-                                endpoint_detector,
-                                use_exact_firered_endpoint and has_phrase_end,
-                            )
-                            )
-                        raw_snapshot = decode_window.copy()
+                            if confirmed_silence_end_sample is not None:
+                                split_at = min(
+                                    window_audio.size,
+                                    max(1, confirmed_silence_end_sample),
+                                )
+                                decode_window = window_audio[:split_at]
+                                endpoint_remainder = window_audio[split_at:]
+                                speech_end_sample = split_at
+                                padding_samples = max(1, int(0.1 * self.sampling_rate))
+                                trim_source = window_audio[
+                                    : min(
+                                        window_audio.size,
+                                        split_at + padding_samples,
+                                    )
+                                ]
+                            else:
+                                decode_window, endpoint_remainder = (
+                                    self._split_at_firered_endpoint(
+                                        window_audio,
+                                        endpoint_detector,
+                                        use_exact_endpoint and has_phrase_end,
+                                        detector_window_offset,
+                                    )
+                                )
+                                if use_exact_endpoint and has_phrase_end:
+                                    speech_end_sample = decode_window.size
+                                    padding_samples = max(
+                                        1,
+                                        int(0.1 * self.sampling_rate),
+                                    )
+                                    trim_source = window_audio[
+                                        : min(
+                                            window_audio.size,
+                                            decode_window.size + padding_samples,
+                                        )
+                                    ]
+                        raw_snapshot = self._trim_speech_window(
+                            trim_source,
+                            speech_start_sample,
+                            speech_end_sample,
+                        )
                         snapshot = await asyncio.to_thread(
                             self._enhance_audio_window,
                             raw_snapshot,
@@ -1156,15 +1481,19 @@ class STTService:
                                 "Skipping decode: no speech activity detected in %.2fs audio window",
                                 audio_duration_s,
                             )
-                            window_audio = np.array([], dtype=np.float32)
-                            samples_at_last_vad_check = 0
-                            self._reset_endpoint_detectors()
+                            context_samples = max(
+                                1,
+                                int(0.1 * self.sampling_rate),
+                            )
+                            window_audio = window_audio[-context_samples:].copy()
+                            samples_at_last_vad_check = window_audio.size
+                            reset_endpoint_timeline(window_audio)
                             last_emit_time = time.time()
                             continue
                         if reached_time_limit and not has_phrase_end:
                             logger.debug(
                                 "Forcing STT decode at max phrase length: audio=%.2fs wall=%.2fs",
-                                audio_duration_s,
+                                speech_duration_s,
                                 wall_duration_s,
                             )
                         try:
@@ -1183,7 +1512,7 @@ class STTService:
                             consecutive_decode_failures += 1
                             window_audio = np.array([], dtype=np.float32)
                             samples_at_last_vad_check = 0
-                            self._reset_endpoint_detectors()
+                            reset_endpoint_timeline()
                             last_emit_time = time.time()
                             logger.exception(
                                 "STT decode failed (%s/%s); dropping the failed window and continuing",
@@ -1196,7 +1525,7 @@ class STTService:
                         if self._paused:
                             window_audio = np.array([], dtype=np.float32)
                             samples_at_last_vad_check = 0
-                            self._reset_endpoint_detectors()
+                            reset_endpoint_timeline()
                             last_emit_time = time.time()
                             continue
                         text = self._prepare_transcription(result)
@@ -1209,17 +1538,26 @@ class STTService:
                             yield text
 
                         retained_parts: list[np.ndarray] = []
-                        if overlap_samples > 0 and raw_snapshot.size > overlap_samples:
-                            retained_parts.append(raw_snapshot[-overlap_samples:])
                         if endpoint_remainder.size:
+                            if overlap_samples > 0 and decode_window.size > overlap_samples:
+                                retained_parts.append(decode_window[-overlap_samples:])
                             retained_parts.append(endpoint_remainder)
+                        else:
+                            context_samples = max(
+                                overlap_samples,
+                                padding_samples,
+                            )
+                            if context_samples > 0 and window_audio.size:
+                                retained_parts.append(
+                                    window_audio[-context_samples:].copy()
+                                )
                         if retained_parts:
                             window_audio = np.concatenate(retained_parts)
                             samples_at_last_vad_check = window_audio.size
                         else:
                             window_audio = np.array([], dtype=np.float32)
                             samples_at_last_vad_check = 0
-                        self._reset_endpoint_detectors(window_audio)
+                        reset_endpoint_timeline(window_audio)
                         last_emit_time = time.time()
 
                 except Empty:
@@ -1228,7 +1566,13 @@ class STTService:
                     continue
         finally:
             self._stop_audio = True
-            self._reset_endpoint_detectors()
+            reset_endpoint_timeline()
             producer_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await producer_task
+            try:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await producer_task
+            finally:
+                try:
+                    await asyncio.to_thread(self.close)
+                except Exception:
+                    logger.exception("Failed to close the STT backend after audio streaming")

@@ -5,6 +5,7 @@ export type SelectOption = {
   value: string
   badge?: string
   recommended?: boolean
+  searchTerms?: string[]
 }
 
 type Props = {
@@ -29,6 +30,7 @@ export default function SelectField({ label, value, options, onChange, searchabl
     return options.filter(option => (
       option.label.toLowerCase().includes(normalizedQuery)
       || option.value.toLowerCase().includes(normalizedQuery)
+      || option.searchTerms?.some(term => term.toLowerCase().includes(normalizedQuery))
     ))
   }, [options, query])
 

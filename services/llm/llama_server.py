@@ -293,6 +293,33 @@ class NativeLlamaServer:
             ),
         )
 
+    def create_plamo_completion(self, *, parts, max_tokens: int, timeout: float | None = None):
+        budget = self.request_timeout_s if timeout is None else float(timeout)
+        deadline = time.monotonic() + budget
+
+        def request(path, payload):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("llama-server request budget exhausted")
+            return self._request("POST", path, payload, timeout=remaining)
+
+        # A single tokenize request is the normal path. Literal control markers
+        # require separate tokenization so subtitle text cannot inject PFML tags.
+        if not any("<|" in text for text, special in parts if not special):
+            parts = [("".join(text for text, _ in parts), True)]
+        tokens = []
+        for text, special in parts:
+            tokens.extend(request("/tokenize", {
+                "content": text, "add_special": False, "parse_special": special,
+            })["tokens"])
+        result = request("/completion", {
+            "prompt": tokens, "temperature": 0.0, "top_k": 1,
+            "n_predict": max_tokens, "stop": ["<|plamo:tag|>", "<|plamo:bos|>"],
+        })
+        reason = "length" if result.get("stopped_limit") or result.get("stop_type") == "limit" else "stop"
+        return {"choices": [{"message": {"content": result["content"]},
+                             "finish_reason": reason}], "timings": result.get("timings")}
+
     def close(self) -> None:
         process = getattr(self, "process", None)
         if process is not None and process.poll() is None:

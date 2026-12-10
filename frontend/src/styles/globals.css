@@ -819,6 +819,12 @@ textarea {
   min-width: 0;
 }
 
+.field-help {
+  margin: -6px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .span-2 {
   grid-column: span 2;
 }
@@ -1220,6 +1226,12 @@ textarea {
   position: relative;
   display: grid;
   gap: 14px;
+}
+
+.plamo-prompt-context .field-help {
+  margin: 0;
+  padding-block: 6px 12px;
+  line-height: 1.5;
 }
 
 .prompt-editor {

@@ -106,6 +106,14 @@ const LANGUAGES: [string, string][] = [
 export const LANGUAGE_OPTIONS: SelectOption[] = LANGUAGES.map(([value, name]) => ({
   value,
   label: `${name} (${value})`,
+  searchTerms: value === 'zh'
+    ? [
+      'Cantonese', 'yue', 'Wu', 'wuu', 'Min', 'nan', 'Min Nan',
+      'Southern Min', 'Hokkien', 'Hakka', 'hak', 'Gan', 'Xiang',
+      'Xiang Chinese', 'hsn', 'Jin', 'Jin Chinese', 'cjy',
+      'regional Mandarin', 'Mandarin dialect', 'regional Chinese',
+    ]
+    : undefined,
 }))
 
 const LANGUAGE_NAMES = new Map(LANGUAGES)

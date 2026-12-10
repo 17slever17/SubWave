@@ -124,6 +124,149 @@ describe('SettingsPage', () => {
     vi.useRealTimers()
   })
 
+  it('switches prompt editors without materializing inherited PLaMo values or losing the Gemma template', async () => {
+    const template = 'STYLE: friendly.\ngender: female.\nspeaker gender: masculine.\nOther instructions.'
+    const plamo = { value: 'models/translate-plamo-3-sub-0.8b-Q4_K_M.gguf', label: 'PLaMo', family: 'plamo', languages: ['en', 'ru'] }
+    vi.mocked(client.getCapabilities).mockResolvedValue({ ...structuredClone(capabilities), translation_models: [...capabilities.translation_models, plamo] })
+    vi.mocked(client.getPrompts).mockResolvedValue({ ...structuredClone(prompts), presets: { en_to_ru: { ...prompts.presets.en_to_ru, template, plamo_gender: '' } } })
+    render(<SettingsPage />)
+    expect(await screen.findByLabelText('System prompt')).toHaveValue(template)
+    fireEvent.click(screen.getByRole('button', { name: /Translation model:/ }))
+    fireEvent.click(screen.getByRole('option', { name: /PLaMo/ }))
+    expect(screen.getByRole('button', { name: 'Style: Friendly' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Speaker gender: None' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Edit current' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Speaker gender: None' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Female' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(client.savePrompts).toHaveBeenCalledTimes(1))
+    const saved = vi.mocked(client.savePrompts).mock.calls[0][0].presets.en_to_ru
+    expect(saved).toMatchObject({ template, plamo_gender: 'female' })
+    expect(saved).not.toHaveProperty('plamo_style')
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit current' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Style: Friendly' }))
+    fireEvent.click(screen.getByRole('option', { name: 'None' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(client.savePrompts).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(client.savePrompts).mock.calls[1][0].presets.en_to_ru)
+      .toMatchObject({ template, plamo_style: '', plamo_gender: 'female' })
+    fireEvent.click(screen.getByRole('button', { name: /Translation model:/ }))
+    fireEvent.click(screen.getByRole('option', { name: /Translate Gemma Sub E4B/ }))
+    expect(screen.getByLabelText('System prompt')).toHaveValue(template)
+  })
+
+  function configureGranitePrompts() {
+    vi.mocked(client.getPrompts).mockResolvedValue({
+      ...structuredClone(prompts),
+      presets: {
+        ...structuredClone(prompts.presets),
+        ja_to_ru: { ...prompts.presets.en_to_ru, name: 'Japanese to Russian', source_language: 'ja' },
+        en_alternative: { ...prompts.presets.en_to_ru, name: 'Alt English', template: 'Translate concisely.' },
+      },
+    })
+    vi.mocked(client.getCapabilities).mockResolvedValue({
+      ...structuredClone(capabilities),
+      languages: [...capabilities.languages, { value: 'ja', label: 'Japanese (ja)' }],
+      source_languages: ['en', 'ja'],
+      stt_models: [
+        ...capabilities.stt_models,
+        { value: 'parakeet-ja', label: 'Parakeet Japanese', languages: ['ja'], installed: true },
+        {
+          value: 'native-granite-turboctc-q8_0',
+          label: 'Granite Speech TurboCTC (alternative)',
+          languages: ['en', 'ja'],
+          backend: 'transcribe_cpp',
+          devices: ['cpu'],
+          visible: true,
+        },
+      ],
+      stt_defaults: { en: 'parakeet-en', ja: 'parakeet-ja' },
+      translation_models: capabilities.translation_models.map(model => ({
+        ...model, languages: [...model.languages, 'ja'],
+      })),
+    })
+    vi.mocked(client.getConfig).mockResolvedValue({
+      ...structuredClone(config),
+      translation: { ...config.translation, model_path: capabilities.translation_models[1].value },
+    })
+  }
+
+  async function selectGranite() {
+    fireEvent.click(await screen.findByRole('button', { name: 'ASR model: Auto (Parakeet English)' }))
+    fireEvent.click(screen.getByRole('option', { name: /Granite Speech TurboCTC/ }))
+    await waitFor(() => expect(client.saveConfig).toHaveBeenCalledTimes(1), { timeout: 1500 })
+    expect(vi.mocked(client.saveConfig).mock.calls[0][0].stt.sherpa_model_id).toBe('native-granite-turboctc-q8_0')
+  }
+
+  it.each([
+    ['Translation preset', 'Japanese to Russian', 'ja_to_ru', 'ja'],
+    ['Preset', 'Alt English (English to Russian)', 'en_alternative', 'en'],
+  ])('resets compatible Granite to auto when switching %s to %s', async (selector, option, preset, source) => {
+    configureGranitePrompts()
+    render(<SettingsPage />)
+    await selectGranite()
+
+    fireEvent.click(screen.getByRole('button', { name: `${selector}: English to Russian` }))
+    fireEvent.click(screen.getByRole('option', { name: option }))
+
+    await waitFor(() => expect(client.saveConfig).toHaveBeenCalledTimes(2), { timeout: 1500 })
+    const saved = vi.mocked(client.saveConfig).mock.calls.at(-1)![0]
+    expect(saved.translation.prompt_preset).toBe(preset)
+    expect(saved.language).toBe(source)
+    expect(saved.stt.sherpa_model_id).toBe('auto')
+    expect(saved.translation.model_path).toBe(capabilities.translation_models[1].value)
+  })
+
+  it('resets compatible Granite to auto when editing the source language within a preset', async () => {
+    configureGranitePrompts()
+    render(<SettingsPage />)
+    await selectGranite()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit current' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Prompt source: English (en)' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Japanese (ja)' }))
+
+    await waitFor(() => expect(client.saveConfig).toHaveBeenCalledTimes(2), { timeout: 1500 })
+    const saved = vi.mocked(client.saveConfig).mock.calls.at(-1)![0]
+    expect(saved.translation.prompt_preset).toBe('en_to_ru')
+    expect(saved.language).toBe('ja')
+    expect(saved.stt.sherpa_model_id).toBe('auto')
+    expect(saved.translation.model_path).toBe(capabilities.translation_models[1].value)
+  })
+
+  it('preserves manual Granite after same-source prompt text edits and saves', async () => {
+    configureGranitePrompts()
+    render(<SettingsPage />)
+    await selectGranite()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit current' }))
+    fireEvent.change(screen.getByLabelText('System prompt'), { target: { value: 'Use a concise translation style.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(client.savePrompts).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(client.savePrompts).mock.calls[0][0].presets.en_to_ru.template).toBe('Use a concise translation style.')
+    expect(screen.getByRole('button', { name: 'ASR model: Granite Speech TurboCTC (alternative)' })).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText('Subtitle font size'), { target: { value: '30' } })
+    await waitFor(() => expect(client.saveConfig).toHaveBeenCalledTimes(2), { timeout: 1500 })
+    const saved = vi.mocked(client.saveConfig).mock.calls.at(-1)![0]
+    expect(saved.stt.sherpa_model_id).toBe('native-granite-turboctc-q8_0')
+    expect(saved.translation.prompt_preset).toBe('en_to_ru')
+    expect(saved.language).toBe('en')
+  })
+
+  it('preserves saved Granite on page load without autosaving', async () => {
+    configureGranitePrompts()
+    vi.mocked(client.getConfig).mockResolvedValue({
+      ...structuredClone(config),
+      stt: { ...config.stt, sherpa_model_id: 'native-granite-turboctc-q8_0' },
+    })
+    render(<SettingsPage />)
+
+    expect(await screen.findByRole('button', { name: 'ASR model: Granite Speech TurboCTC (alternative)' })).toBeInTheDocument()
+    await new Promise(resolve => window.setTimeout(resolve, 550))
+    expect(client.saveConfig).not.toHaveBeenCalled()
+  })
+
   it('loads settings and autosaves a font change with matching source size', async () => {
     render(<SettingsPage />)
     expect(screen.queryByLabelText('Audio source')).not.toBeInTheDocument()
@@ -222,6 +365,204 @@ describe('SettingsPage', () => {
     fireEvent.click(provider)
     expect(screen.getByRole('option', { name: 'GPU (CUDA)' })).toBeInTheDocument()
     expect(client.saveConfig).not.toHaveBeenCalled()
+  })
+
+  it('shows the provider-specific auto default when that legacy model is hidden', async () => {
+    const legacyCudaModel = {
+      value: 'legacy-sherpa-en',
+      label: 'Legacy Sherpa English',
+      languages: ['en'],
+      backend: 'sherpa',
+      devices: ['cpu', 'cuda'],
+      visible: false,
+    }
+    vi.mocked(client.getConfig).mockResolvedValue({
+      ...structuredClone(config),
+      stt: { ...config.stt, sherpa_onnx_provider: 'cuda' },
+    })
+    vi.mocked(client.getCapabilities).mockResolvedValue({
+      ...structuredClone(capabilities),
+      stt_models: [...capabilities.stt_models, legacyCudaModel],
+      stt_defaults_by_provider: {
+        cpu: { en: 'parakeet-en' },
+        cuda: { en: legacyCudaModel.value },
+      },
+      stt_providers: [
+        ...capabilities.stt_providers,
+        { value: 'cuda', label: 'GPU (CUDA)' },
+      ],
+    })
+
+    render(<SettingsPage />)
+
+    expect(await screen.findByRole('button', {
+      name: 'ASR model: Auto (Legacy Sherpa English)',
+    })).toBeInTheDocument()
+    expect(client.saveConfig).not.toHaveBeenCalled()
+  })
+
+  it('preserves a saved native model and CUDA provider on page load without autosaving', async () => {
+    const nativeModel = {
+      value: 'native-parakeet-ultra-q8_0',
+      label: 'European languages - Parakeet Ultra (better)',
+      languages: ['en'],
+      backend: 'transcribe_cpp',
+      devices: ['cpu'],
+      visible: true,
+      ready: false,
+      weights_installed: false,
+      runtime_available: true,
+      downloadable: true,
+    }
+    vi.mocked(client.getConfig).mockResolvedValue({
+      ...structuredClone(config),
+      stt: {
+        ...config.stt,
+        sherpa_model_id: nativeModel.value,
+        sherpa_onnx_provider: 'cuda',
+      },
+    })
+    vi.mocked(client.getCapabilities).mockResolvedValue({
+      ...structuredClone(capabilities),
+      stt_models: [...capabilities.stt_models, nativeModel],
+      stt_providers: [
+        ...capabilities.stt_providers,
+        { value: 'cuda', label: 'GPU (CUDA)' },
+      ],
+    })
+
+    render(<SettingsPage />)
+
+    expect(await screen.findByRole('button', {
+      name: 'ASR model: European languages - Parakeet Ultra (better)',
+    })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'ASR device: Custom' })).toBeInTheDocument()
+    await new Promise(resolve => window.setTimeout(resolve, 550))
+
+    expect(client.saveConfig).not.toHaveBeenCalled()
+  })
+
+  it('coerces to CPU and saves only after the user selects a CPU-only native model', async () => {
+    const nativeModel = {
+      value: 'native-parakeet-ultra-q8_0',
+      label: 'European languages - Parakeet Ultra (better)',
+      languages: ['en'],
+      backend: 'transcribe_cpp',
+      devices: ['cpu'],
+      visible: true,
+      ready: false,
+      weights_installed: false,
+      runtime_available: true,
+      downloadable: true,
+    }
+    vi.mocked(client.getConfig).mockResolvedValue({
+      ...structuredClone(config),
+      stt: { ...config.stt, sherpa_onnx_provider: 'cuda' },
+    })
+    vi.mocked(client.getCapabilities).mockResolvedValue({
+      ...structuredClone(capabilities),
+      stt_models: [...capabilities.stt_models, nativeModel],
+      stt_providers: [
+        ...capabilities.stt_providers,
+        { value: 'cuda', label: 'GPU (CUDA)' },
+      ],
+    })
+
+    render(<SettingsPage />)
+
+    fireEvent.click(await screen.findByRole('button', {
+      name: 'ASR model: Auto (Parakeet English)',
+    }))
+    fireEvent.click(screen.getByRole('option', {
+      name: /European languages - Parakeet Ultra \(better\)/,
+    }))
+
+    expect(await screen.findByRole('button', {
+      name: 'ASR device: CPU (Recommended)',
+    })).toBeInTheDocument()
+    await waitFor(() => expect(client.saveConfig).toHaveBeenCalledTimes(1), {
+      timeout: 1500,
+    })
+    const saved = vi.mocked(client.saveConfig).mock.calls[0][0]
+    expect(saved.stt.sherpa_model_id).toBe(nativeModel.value)
+    expect(saved.stt.sherpa_onnx_provider).toBe('cpu')
+  })
+
+  it('coerces to CPU after a user changes language to a CPU-only auto default', async () => {
+    const senseVoice = {
+      value: 'native-sensevoice-small-q8_0',
+      label: 'SenseVoice Small',
+      languages: ['ko'],
+      backend: 'transcribe_cpp',
+      devices: ['cpu'],
+      visible: true,
+      downloadable: true,
+    }
+    vi.mocked(client.getConfig).mockResolvedValue({
+      ...structuredClone(config),
+      stt: { ...config.stt, sherpa_onnx_provider: 'cuda' },
+    })
+    vi.mocked(client.getCapabilities).mockResolvedValue({
+      ...structuredClone(capabilities),
+      languages: [
+        ...capabilities.languages,
+        { value: 'ko', label: 'Korean (ko)' },
+      ],
+      source_languages: ['en', 'ko'],
+      stt_models: [...capabilities.stt_models, senseVoice],
+      stt_defaults_by_provider: {
+        cpu: { en: 'parakeet-en', ko: senseVoice.value },
+        cuda: { en: 'legacy-sherpa-en' },
+      },
+      stt_providers: [
+        ...capabilities.stt_providers,
+        { value: 'cuda', label: 'GPU (CUDA)' },
+      ],
+    })
+
+    render(<SettingsPage />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit current' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Prompt source: English (en)' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Korean (ko)' }))
+
+    expect(await screen.findByRole('button', {
+      name: 'ASR device: CPU (Recommended)',
+    })).toBeInTheDocument()
+    await waitFor(() => expect(client.saveConfig).toHaveBeenCalled(), { timeout: 1500 })
+    const saved = vi.mocked(client.saveConfig).mock.calls.at(-1)?.[0]
+    expect(saved?.language).toBe('ko')
+    expect(saved?.stt.sherpa_model_id).toBe('auto')
+    expect(saved?.stt.sherpa_onnx_provider).toBe('cpu')
+  })
+
+  it('reports a missing native runtime even when weights are still pending', async () => {
+    const nativeModel = {
+      value: 'native-parakeet-ultra-q8_0',
+      label: 'European languages - Parakeet Ultra (better)',
+      languages: ['en'],
+      backend: 'transcribe_cpp',
+      devices: ['cpu'],
+      visible: true,
+      ready: false,
+      weights_installed: false,
+      runtime_available: false,
+      downloadable: true,
+    }
+    vi.mocked(client.getConfig).mockResolvedValue({
+      ...structuredClone(config),
+      stt: { ...config.stt, sherpa_model_id: nativeModel.value },
+    })
+    vi.mocked(client.getCapabilities).mockResolvedValue({
+      ...structuredClone(capabilities),
+      stt_models: [...capabilities.stt_models, nativeModel],
+    })
+
+    render(<SettingsPage />)
+
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      'The native runtime DLL is missing, so this model cannot start even after its weights are downloaded.',
+    )
+    expect(screen.getByText('STT runtime missing · LLM found')).toBeInTheDocument()
   })
 
   it('persists a newly created prompt immediately without entering edit mode', async () => {

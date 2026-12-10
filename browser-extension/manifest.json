@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Realtime Translator",
-  "version": "0.2.6",
+  "version": "0.2.9",
   "description": "Capture tab audio and display local realtime translations.",
   "minimum_chrome_version": "127",
   "icons": {
@@ -21,7 +21,9 @@
     "http://127.0.0.1/*",
     "https://*.youtube.com/*",
     "https://youtu.be/*",
-    "https://*.twitch.tv/*"
+    "https://*.twitch.tv/*",
+    "https://live.bilibili.com/*",
+    "https://www.bilibili.com/*"
   ],
   "background": {
     "service_worker": "service-worker.js"
@@ -43,7 +45,9 @@
         "https://music.youtube.com/*",
         "https://youtu.be/*",
         "https://twitch.tv/*",
-        "https://www.twitch.tv/*"
+        "https://www.twitch.tv/*",
+        "https://live.bilibili.com/*",
+        "https://www.bilibili.com/video/*"
       ],
       "js": ["content-script.js"],
       "run_at": "document_start",
@@ -51,6 +55,6 @@
     }
   ],
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self'; connect-src http://127.0.0.1:* ws://127.0.0.1:8766"
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src http://127.0.0.1:* ws://127.0.0.1:*"
   }
 }

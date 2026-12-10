@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from services.runtime.paths import APP_DIR, resolve_runtime_path
-from services.stt.models import get_sherpa_model
+from services.runtime.asr_warmup import mark_pending
+from services.stt.models import GIGAAM_V4_FILES, GIGAAM_V4_ID, get_sherpa_model
 from scripts.download_parallel import download as parallel_download
 
 
@@ -15,6 +16,10 @@ ProgressCallback = Callable[[str], None]
 MODELS_DIR = APP_DIR / "models"
 
 TRANSLATION_DOWNLOADS: dict[str, dict[str, Any]] = {
+    "translate-plamo-3-sub-0.8b-q4_k_m.gguf": {
+        "repo_id": "17slever17/translate-plamo-3-sub-0.8b-GGUF",
+        "preferred_filename": "translate-plamo-3-sub-0.8b-Q4_K_M.gguf",
+    },
     "translate_gemma4_sub-e2b-q4_k_xl.gguf": {
         "repo_id": "17slever17/translate-gemma-4-sub-E2B-GGUF",
         "preferred_filename": "translate_gemma4_sub-E2B-Q4_K_XL.gguf",
@@ -141,7 +146,8 @@ def translation_mtp_path(
     spec = TRANSLATION_DOWNLOADS.get(Path(configured_model_path).name.casefold())
     if spec is None:
         return None
-    return MODELS_DIR / spec["mtp_filename"]
+    filename = spec.get("mtp_filename")
+    return MODELS_DIR / filename if filename else None
 
 
 def should_use_translation_mtp(
@@ -156,7 +162,7 @@ def should_use_translation_mtp(
 
     spec = TRANSLATION_DOWNLOADS.get(Path(configured_model_path).name.casefold())
     if spec is not None:
-        return device.strip().lower() in spec["mtp_devices"]
+        return bool(spec.get("mtp_filename")) and device.strip().lower() in spec.get("mtp_devices", ())
 
     # Custom targets can use MTP when the user explicitly supplies a matching draft.
     return configured_mtp_path.strip().lower() != "auto"
@@ -167,6 +173,9 @@ def ensure_translation_mtp_model(
     configured_mtp_path: str = "auto",
     callback: ProgressCallback | None = None,
 ) -> Path | None:
+    spec = TRANSLATION_DOWNLOADS.get(Path(configured_model_path).name.casefold())
+    if spec is not None and not spec.get("mtp_filename"):
+        return None
     desired = translation_mtp_path(configured_model_path, configured_mtp_path)
     if desired is None:
         _emit(callback, "MTP disabled for custom translation model.")
@@ -174,8 +183,7 @@ def ensure_translation_mtp_model(
     if desired.is_file():
         return desired
 
-    spec = TRANSLATION_DOWNLOADS.get(Path(configured_model_path).name.casefold())
-    if spec is None:
+    if spec is None or not spec.get("mtp_filename"):
         return None
 
     from huggingface_hub import HfApi
@@ -212,20 +220,60 @@ def ensure_translation_mtp_model(
     return desired
 
 
+def _gigaam_file_signatures(directory: Path) -> tuple:
+    signatures = []
+    for name in GIGAAM_V4_FILES:
+        try:
+            stat = (directory / name).stat()
+            signatures.append((stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            signatures.append(None)
+    return tuple(signatures)
+
+
 def ensure_stt_model(
     stt_config: dict[str, Any],
     language: str,
     callback: ProgressCallback | None = None,
 ) -> Path:
-    spec = get_sherpa_model(str(stt_config.get("sherpa_model_id", "auto")), language)
+    spec = get_sherpa_model(
+        str(stt_config.get("sherpa_model_id", "auto")),
+        language,
+        provider=str(stt_config.get("sherpa_onnx_provider", "cpu")),
+    )
+    if spec.backend != "sherpa":
+        from services.runtime.native_runtime import ensure_native_runtime
+
+        ensure_native_runtime(MODELS_DIR.parent, callback=callback)
+        _emit(callback, f"Downloading STT model: {spec.label}...")
+        from scripts.download_native_asr_models import install
+
+        expected = MODELS_DIR / spec.model_file
+        existed = expected.is_file()
+        result = install(
+            spec.model_id,
+            callback=callback,
+            models_root=MODELS_DIR,
+        )
+        if not existed and Path(result).resolve() == expected.resolve():
+            mark_pending(Path(result), spec.model_id)
+        _emit(callback, f"STT model ready: {result}")
+        return result
+
     destination = MODELS_DIR / spec.model_id
-    if destination.is_dir() and any(destination.rglob("*.onnx")):
+    if spec.model_id == GIGAAM_V4_ID and spec.is_installed(MODELS_DIR):
+        return destination
+    if spec.model_id != GIGAAM_V4_ID and destination.is_dir() and any(destination.rglob("*.onnx")):
         return destination
 
     _emit(callback, f"Downloading STT model: {spec.label}...")
     from scripts.download_sherpa_models import install
 
+    before = _gigaam_file_signatures(destination) if spec.model_id == GIGAAM_V4_ID else None
     result = install(spec.model_id, callback=callback)
+    installed = before is None or before != _gigaam_file_signatures(destination)
+    if installed and Path(result).resolve() == destination.resolve():
+        mark_pending(Path(result), spec.model_id)
     _emit(callback, f"STT model ready: {result}")
     return result
 

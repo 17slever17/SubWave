@@ -1,0 +1,15 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2dc2b66..f1bbbee 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -456,6 +456,10 @@ add_subdirectory(ggml)
+ 
+ add_subdirectory(src)
+ 
++if(DEFINED RT_ASR_BRIDGE_CMAKE AND NOT "${RT_ASR_BRIDGE_CMAKE}" STREQUAL "")
++    include("${RT_ASR_BRIDGE_CMAKE}")
++endif()
++
+ if(TRANSCRIBE_BUILD_EXAMPLES)
+     add_subdirectory(examples)
+ endif()

@@ -349,6 +349,8 @@ class SubtitleOverlay:
                     "youtu.be",
                     "twitch.tv",
                     "www.twitch.tv",
+                    "live.bilibili.com",
+                    "www.bilibili.com",
                 }
                 should_show = supported_host and bridge_state.visible and is_fresh
                 debug_tuple = (

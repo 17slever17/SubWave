@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 
 from configs.settings import Config, context_window_for_subtitles
+from services.stt.models import normalize_model_id
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +46,14 @@ class ConfigService:
                 )
                 loaded = {}
             merged = self._deep_merge(defaults, loaded)
+            self._normalize_stt_model(merged)
             self._normalize_translation_context(merged)
             return self._with_meta(merged)
 
     def write(self, data: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             payload = self._without_meta(data)
+            self._normalize_stt_model(payload)
             self._normalize_translation_context(payload)
             self._atomic_write_text(
                 self.path,
@@ -72,6 +75,7 @@ class ConfigService:
         with self._lock:
             current = self._without_meta(self.read())
             result = self._deep_merge(current, patch)
+            self._normalize_stt_model(result)
             self._normalize_translation_context(result)
             return result
 
@@ -123,8 +127,15 @@ class ConfigService:
                 )
                 loaded = {}
             result = self._deep_merge(defaults, loaded)
+            self._normalize_stt_model(result)
             self._normalize_translation_context(result)
             return result
+
+    @staticmethod
+    def _normalize_stt_model(data: dict[str, Any]) -> None:
+        stt = data.get("stt")
+        if isinstance(stt, dict) and isinstance(stt.get("sherpa_model_id"), str):
+            stt["sherpa_model_id"] = normalize_model_id(stt["sherpa_model_id"])
 
     @staticmethod
     def _normalize_translation_context(data: dict[str, Any]) -> None:

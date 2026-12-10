@@ -1,9 +1,23 @@
 import { useEffect, useState } from 'react'
 import type { Capabilities, PromptPreset, PromptState } from '../../types'
 import { ConfirmDialog } from './Dialog'
-import SelectField from './SelectField'
+import SelectField, { type SelectOption } from './SelectField'
 import { promptPresetLabel } from './promptLabels'
 import { LANGUAGE_OPTIONS, languageDisplayName, languageOption } from './languages'
+import { sameModelFile } from './settingsUtils'
+
+const PLAMO_STYLE_OPTIONS: SelectOption[] = [
+  { value: '', label: 'None' },
+  { value: 'friendly', label: 'Friendly' },
+  { value: 'neutral', label: 'Neutral' },
+  { value: 'official', label: 'Official' },
+]
+
+const PLAMO_GENDER_OPTIONS: SelectOption[] = [
+  { value: '', label: 'None' },
+  { value: 'female', label: 'Female' },
+  { value: 'male', label: 'Male' },
+]
 
 type Props = {
   prompts: PromptState | null
@@ -12,9 +26,10 @@ type Props = {
   onReset: (id?: string) => void | Promise<void>
   onDelete: (id: string) => void | Promise<void>
   capabilities: Capabilities | null
+  modelPath: string
 }
 
-export default function PromptSettingsPanel({ prompts, onChange, onSave, onReset, onDelete, capabilities }: Props) {
+export default function PromptSettingsPanel({ prompts, onChange, onSave, onReset, onDelete, capabilities, modelPath }: Props) {
   const [isEditing, setIsEditing] = useState(false)
   const [draftBeforeEdit, setDraftBeforeEdit] = useState<PromptState | null>(null)
   const [createDialogOpen, setCreateDialogOpen] = useState(false)
@@ -29,12 +44,22 @@ export default function PromptSettingsPanel({ prompts, onChange, onSave, onReset
     label: promptPresetLabel(preset),
     value: id,
   }))
-  const capabilityLanguages = capabilities?.languages ?? LANGUAGE_OPTIONS
+  const capabilityLanguages = capabilities?.languages.map(option => ({
+    ...option,
+    searchTerms: option.search_terms,
+  })) ?? LANGUAGE_OPTIONS
   const sourceOptions = capabilityLanguages.filter(option => capabilities?.source_languages.includes(option.value) ?? true)
   const targetOptions = capabilityLanguages.filter(option => capabilities?.target_languages.includes(option.value) ?? true)
   const activeSource = capabilityLanguageCode(activePreset?.source_language ?? 'en', capabilityLanguages)
   const activeTarget = capabilityLanguageCode(activePreset?.target_language ?? 'ru', capabilityLanguages)
   const activeModelWarning = compatibilityWarning(activeSource, activeTarget, capabilities)
+  const isPlamo = capabilities?.translation_models.some(model => (
+    model.family?.toLowerCase() === 'plamo' && sameModelFile(model.value, modelPath)
+  )) || sameModelFile(modelPath, 'translate-plamo-3-sub-0.8b-q4_k_m.gguf')
+  const plamoStyle = typeof activePreset?.plamo_style === 'string'
+    ? activePreset.plamo_style : legacyPlamoValue(activePreset?.template ?? '', 'style')
+  const plamoGender = typeof activePreset?.plamo_gender === 'string'
+    ? activePreset.plamo_gender : legacyPlamoValue(activePreset?.template ?? '', 'gender')
 
   const updateActivePreset = (patch: Partial<PromptPreset>) => {
     if (!isEditing || !activePreset) return
@@ -210,7 +235,26 @@ export default function PromptSettingsPanel({ prompts, onChange, onSave, onReset
         )}
       </div>
       {activeModelWarning && <div className="model-compatibility-warning">{activeModelWarning}</div>}
-      <label className="field prompt-editor-field">
+      {isPlamo ? <div className="plamo-prompt-context">
+        <h3>PLaMo translation context</h3>
+        <p className="field-help">PFML3 is automatic. Arbitrary Gemma system instructions are not passed to PLaMo; older presets may inherit style and gender lines.</p>
+        <div className="prompt-meta-grid">
+          <SelectField
+            label="Style"
+            value={plamoStyle}
+            options={includeSavedOption(PLAMO_STYLE_OPTIONS, plamoStyle)}
+            disabled={!isEditing}
+            onChange={value => updateActivePreset({ plamo_style: value })}
+          />
+          <SelectField
+            label="Speaker gender"
+            value={plamoGender}
+            options={includeSavedOption(PLAMO_GENDER_OPTIONS, plamoGender)}
+            disabled={!isEditing}
+            onChange={value => updateActivePreset({ plamo_gender: value })}
+          />
+        </div>
+      </div> : <label className="field prompt-editor-field">
         <span>System prompt</span>
         <textarea
           className={`prompt-editor ${isEditing ? 'editing' : 'readonly'}`}
@@ -220,7 +264,7 @@ export default function PromptSettingsPanel({ prompts, onChange, onSave, onReset
           aria-disabled={!isEditing}
           onChange={event => updateActivePreset({ template: event.target.value })}
         />
-      </label>
+      </label>}
       <CreatePromptDialog
         open={createDialogOpen}
         onConfirm={createPrompt}
@@ -249,6 +293,18 @@ export default function PromptSettingsPanel({ prompts, onChange, onSave, onReset
       />
     </div>
   )
+}
+
+function includeSavedOption(options: SelectOption[], value: string): SelectOption[] {
+  return options.some(option => option.value === value)
+    ? options : [...options, { value, label: value, badge: 'Custom' }]
+}
+
+function legacyPlamoValue(template: string, key: 'style' | 'gender'): string {
+  const whitespace = '[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]'
+  const pattern = key === 'style' ? '[s\\u017f]tyle' : key
+  const value = new RegExp(`(?:^|(?<=\\n))${whitespace}*${pattern}${whitespace}*:${whitespace}*([^\\n.]+)`, 'i').exec(template)?.[1] ?? ''
+  return value.replace(new RegExp(`^${whitespace}+|${whitespace}+$`, 'g'), '')
 }
 
 function CreatePromptDialog({
@@ -282,7 +338,10 @@ function CreatePromptDialog({
   if (!open) return null
   const defaultName = `${languageDisplayName(source)} to ${languageDisplayName(target)}`
   const canCreate = !useCustomName || Boolean(customName.trim())
-  const languageOptions = capabilities?.languages ?? LANGUAGE_OPTIONS
+  const languageOptions = capabilities?.languages.map(option => ({
+    ...option,
+    searchTerms: option.search_terms,
+  })) ?? LANGUAGE_OPTIONS
   const sourceOptions = languageOptions.filter(option => capabilities?.source_languages.includes(option.value) ?? true)
   const targetOptions = languageOptions.filter(option => capabilities?.target_languages.includes(option.value) ?? true)
   const modelWarning = compatibilityWarning(source, target, capabilities)

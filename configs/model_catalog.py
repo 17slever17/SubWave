@@ -3,7 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from services.stt.models import DEFAULT_MODEL_BY_LANGUAGE, model_options
+from services.stt.models import (
+    CUDA_DEFAULT_MODEL_BY_LANGUAGE,
+    DEFAULT_MODEL_BY_LANGUAGE,
+    get_sherpa_model,
+    normalize_model_id,
+    model_options,
+)
 
 
 LANGUAGE_NAMES = {
@@ -23,6 +29,15 @@ LANGUAGE_NAMES = {
     "zh-hant": "Traditional Chinese",
 }
 
+LANGUAGE_SEARCH_TERMS = {
+    "zh": (
+        "cantonese", "yue", "wu", "wuu", "min", "nan", "min nan",
+        "southern min", "hokkien", "hakka", "hak", "gan", "xiang",
+        "xiang chinese", "hsn", "jin", "jin chinese", "cjy",
+        "regional mandarin", "mandarin dialect", "regional chinese",
+    ),
+}
+
 # Keep this UI list conservative: languages covered by the available STT models
 # and the translation directions supported by the bundled Gemma models.
 GEMMA_LANGUAGES = frozenset(
@@ -34,6 +49,13 @@ GEMMA_LANGUAGES = frozenset(
         "tr", "ug", "uk", "ur", "vi", "yue", "zh", "zh-hant",
     }
 )
+
+PLAMO_LANGUAGES = frozenset({
+    "ar", "bg", "bn", "de", "en", "es", "et", "fa", "fr", "gu",
+    "he", "hi", "hr", "hu", "id", "it", "ja", "kk", "km", "ko",
+    "lt", "lv", "mr", "ms", "my", "nl", "pl", "ru", "sk", "sl",
+    "ta", "te", "th", "tl", "ur", "vi", "zh", "zh-hant",
+})
 
 TRANSLATION_MODELS: tuple[dict[str, Any], ...] = (
     {
@@ -47,6 +69,12 @@ TRANSLATION_MODELS: tuple[dict[str, Any], ...] = (
         "label": "Translate Gemma Sub E2B Q4 (faster)",
         "family": "gemma",
         "languages": GEMMA_LANGUAGES,
+    },
+    {
+        "value": "models/translate-plamo-3-sub-0.8b-Q4_K_M.gguf",
+        "label": "Translate PLaMo 3 Sub 0.8B Q4",
+        "family": "plamo",
+        "languages": PLAMO_LANGUAGES,
     },
 )
 
@@ -89,13 +117,25 @@ def capabilities(models_root: Path) -> dict[str, Any]:
     target_languages = sorted(GEMMA_LANGUAGES)
     return {
         "languages": [
-            {"value": code, "label": f"{LANGUAGE_NAMES.get(code, code)} ({code})"}
+            {
+                "value": code,
+                "label": f"{LANGUAGE_NAMES.get(code, code)} ({code})",
+                **(
+                    {"search_terms": list(LANGUAGE_SEARCH_TERMS[code])}
+                    if code in LANGUAGE_SEARCH_TERMS
+                    else {}
+                ),
+            }
             for code in sorted(GEMMA_LANGUAGES)
         ],
         "source_languages": available_source_languages,
         "target_languages": target_languages,
         "stt_models": stt_models,
         "stt_defaults": DEFAULT_MODEL_BY_LANGUAGE,
+        "stt_defaults_by_provider": {
+            "cpu": DEFAULT_MODEL_BY_LANGUAGE,
+            "cuda": CUDA_DEFAULT_MODEL_BY_LANGUAGE,
+        },
         "translation_models": [
             {**model, "languages": sorted(model["languages"])} for model in TRANSLATION_MODELS
         ],
@@ -136,7 +176,7 @@ def validate_runtime_config(config: dict[str, Any]) -> None:
     stt = section("stt")
     audio = section("audio")
     overlay = section("overlay")
-    selected_stt = str(stt.get("sherpa_model_id", "auto"))
+    selected_stt = normalize_model_id(str(stt.get("sherpa_model_id", "auto")))
     provider = str(stt.get("sherpa_onnx_provider", "cpu")).lower()
 
     number(translation, "n_batch", minimum=1, maximum=4096, default=256)
@@ -213,14 +253,23 @@ def validate_runtime_config(config: dict[str, Any]) -> None:
             "max_phrase_s must be greater than or equal to process_interval_s"
         )
 
+    all_stt = model_options()
+    if selected_stt != "auto" and not any(model["value"] == selected_stt for model in all_stt):
+        # Keep the resolver's unknown-ID error and known-model validation order.
+        get_sherpa_model(selected_stt, source, provider=provider)
     available_stt = [
-        model for model in model_options()
-        if source in model["languages"]
+        model for model in all_stt
+        if source in model["recognition_languages"]
     ]
     if not available_stt:
         raise ValueError(f"No STT model supports source language {source!r}")
     if selected_stt != "auto" and not any(model["value"] == selected_stt for model in available_stt):
         raise ValueError(f"STT model {selected_stt!r} does not support {source!r}")
+    selected_spec = get_sherpa_model(selected_stt, source, provider=provider)
+    if provider == "cuda" and selected_spec.backend != "sherpa":
+        raise ValueError(
+            f"{selected_spec.label} is CPU-only; select CPU or choose a sherpa-onnx model"
+        )
     if provider not in {"cpu", "cuda"}:
         raise ValueError(f"Unsupported STT device: {provider!r}")
     if provider == "cuda":

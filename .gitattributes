@@ -1,0 +1,4 @@
+# Unified patches require space-prefixed empty context lines.
+native_asr/patches/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
+assets/native_asr/*.zip binary
+static/index.html text eol=lf

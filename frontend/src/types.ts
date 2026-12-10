@@ -79,6 +79,8 @@ export type PromptPreset = {
   source_language: string
   target_language: string
   template: string
+  plamo_style?: string
+  plamo_gender?: string
 }
 
 export type PromptState = {
@@ -98,16 +100,28 @@ export type ModelCapability = {
   label: string
   languages: string[]
   installed?: boolean
+  ready?: boolean
+  weights_installed?: boolean
+  runtime_available?: boolean
+  downloadable?: boolean
+  help_text?: string
+  model_file?: string
+  backend?: string
+  architecture?: string
+  devices?: string[]
+  search_terms?: string[]
+  visible?: boolean
   family?: string
   recommended?: boolean
 }
 
 export type Capabilities = {
-  languages: { value: string; label: string }[]
+  languages: { value: string; label: string; search_terms?: string[] }[]
   source_languages: string[]
   target_languages: string[]
   stt_models: ModelCapability[]
   stt_defaults: Record<string, string>
+  stt_defaults_by_provider?: Record<string, Record<string, string>>
   stt_providers: { value: string; label: string }[]
   translation_models: ModelCapability[]
 }

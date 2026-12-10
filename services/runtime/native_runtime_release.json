@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "abi_version": 1,
+  "platform": "windows-x86_64",
+  "upstream_revision": "4d7c1ccefd39e5a9ea36cca5f8fefc6dcc14b99b",
+  "release_tag": "native-asr-v1",
+  "archive_name": "subwave-native-asr-windows-x64-v1.zip",
+  "url": "https://github.com/17slever17/SubWave/releases/download/native-asr-v1/subwave-native-asr-windows-x64-v1.zip",
+  "archive_sha256": "f3e6a3f271e623297270f68abb0c3b0d2626c613b95b30ccbeecddd7365ce341",
+  "archive_size_bytes": 5359745,
+  "published": false,
+  "previous_archive_sha256": [
+    "0104df84daedc711d79bb257f33fce713d6578aca65f2af499486721050cf1ac"
+  ]
+}

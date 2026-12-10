@@ -171,6 +171,7 @@ def context_window_for_subtitles(value: int) -> int:
 
 
 def load_config(config_path: str | None = None) -> Config:
+    from services.stt.models import normalize_model_id
     config = Config()
     logger = logging.getLogger(__name__)
     resolved_path = Path(
@@ -216,4 +217,6 @@ def load_config(config_path: str | None = None) -> Config:
     else:
         logger.warning(f"Config file not found at {resolved_path}, using defaults.")
     
+    if isinstance(config.stt.sherpa_model_id, str):
+        config.stt.sherpa_model_id = normalize_model_id(config.stt.sherpa_model_id)
     return config

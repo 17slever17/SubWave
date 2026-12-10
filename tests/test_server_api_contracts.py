@@ -38,6 +38,42 @@ class ServerApiContractTests(unittest.TestCase):
         self.client.close()
         self.temp_dir.cleanup()
 
+    def test_potato_preset_resolves_language_pair_without_changing_saved_config_on_list(self):
+        plamo = "models/translate-plamo-3-sub-0.8b-Q4_K_M.gguf"
+        gemma = "models/translate_gemma4_sub-E2B-Q4_K_XL.gguf"
+        with (
+            patch.object(app_module, "config_service", self.service),
+            patch.object(app_module, "_push_overlay_preview"),
+        ):
+            for target, expected in (("ru", plamo), ("yue", gemma)):
+                with self.subTest(target=target):
+                    self.service.patch({"translation": {
+                        "target_language": target, "model_path": "models/custom.gguf",
+                    }})
+                    before = self.service.read()["_hash"]
+                    listed = self.client.get("/api/presets").json()["presets"]
+                    potato = next(item for item in listed if item["id"] == "potato")
+                    self.assertEqual(potato["patch"]["translation"]["model_path"], expected)
+                    self.assertEqual(self.service.read()["_hash"], before)
+                    response = self.client.post("/api/presets/apply", json={"id": "potato"})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    result = response.json()
+                    self.assertEqual(result["preset"], potato)
+                    translation = result["config"]["translation"]
+                    self.assertEqual(translation["model_path"], expected)
+                    self.assertEqual(translation["device"], "cpu")
+                    self.assertEqual(translation["n_gpu_layers"], 0)
+                    self.assertFalse(translation["mtp_enabled"])
+
+            for preset_id, expected in (
+                ("max", "models/translate_gemma4_sub-E4B-Q4_K_XL.gguf"),
+                ("medium", gemma),
+            ):
+                response = self.client.post("/api/presets/apply", json={"id": preset_id})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["config"]["translation"]["model_path"], expected)
+                self.assertEqual(response.json()["config"]["translation"]["device"], "gpu")
+
     def test_config_endpoints_reject_non_objects_instead_of_crashing(self):
         with patch.object(app_module, "config_service", self.service):
             response = self.client.post("/api/config", json=["not", "an", "object"])
@@ -152,6 +188,38 @@ class ServerApiContractTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["active"], "custom_spanish")
 
+    def test_prompt_api_preserves_separate_plamo_fields_across_reload(self):
+        prompt_store = PromptStore(Path(self.temp_dir.name) / "prompts.yaml")
+        payload = prompt_store.load()
+        gemma_template = payload["presets"]["ja_to_en"]["template"]
+        payload["presets"]["ja_to_en"].update(plamo_style="casual", plamo_gender="")
+
+        with patch.object(app_module, "prompt_store", prompt_store):
+            saved = self.client.post("/api/prompts", json=payload)
+            self.assertEqual(saved.status_code, 200)
+            preset = self.client.get("/api/prompts").json()["presets"]["ja_to_en"]
+            self.assertEqual(preset["template"], gemma_template)
+            self.assertEqual(preset["plamo_style"], "casual")
+            self.assertEqual(preset["plamo_gender"], "")
+            reset = self.client.post("/api/prompts/reset", json={"id": "ja_to_en"})
+
+        self.assertEqual(reset.status_code, 200)
+        self.assertNotIn("plamo_style", reset.json()["presets"]["ja_to_en"])
+
+    def test_model_status_uses_configured_stt_provider(self):
+        config = self.service.read()
+        config["language"] = "de"
+        config["stt"].update(sherpa_model_id="auto", sherpa_onnx_provider="cuda")
+        self.service.write(config)
+        with patch.object(app_module, "config_service", self.service):
+            response = self.client.get("/api/models/status")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            Path(response.json()["stt"]["path"]).name,
+            "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+        )
+
     def test_frontend_root_redirects_to_control(self):
         response = self.client.get("/", follow_redirects=False)
         self.assertEqual(response.status_code, 307)
@@ -197,20 +265,42 @@ class ServerApiContractTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("active tab", detail)
 
+    def test_preview_uses_running_address_and_never_posts_when_idle(self):
+        with patch.object(app_module.urllib_request, "urlopen") as urlopen:
+            with patch.object(app_module.runtime, "status", return_value={"browser_bridge_port": None}):
+                app_module._push_overlay_preview({"overlay": {"browser_bridge_port": 8765}})
+            urlopen.assert_not_called()
+            with (
+                patch.object(app_module.runtime, "status", return_value={"browser_bridge_port": 45678}),
+                patch.object(app_module.runtime, "browser_bridge_host", "127.0.0.2"),
+            ):
+                app_module._push_overlay_preview({"overlay": {"browser_bridge_host": "127.0.0.1"}})
+            self.assertEqual(urlopen.call_args.args[0].full_url, "http://127.0.0.2:45678/overlay_config")
+
+    def test_recent_extension_heartbeat_is_healthy_without_bridge(self):
+        with patch.object(app_module, "_extension_last_seen", app_module.time.monotonic()):
+            with patch.object(app_module.urllib_request, "urlopen") as urlopen:
+                self.assertTrue(app_module._extension_health("127.0.0.1", None)[0])
+                urlopen.assert_not_called()
+
     def test_health_accepts_an_active_translator_bridge(self):
         with (
             patch.object(app_module, "config_service", self.service),
             patch.object(app_module, "_browser_bridge_health") as bridge_health,
             patch.object(app_module, "_extension_health") as extension_health,
             patch.object(app_module, "get_models_status") as model_status,
+            patch.object(app_module.runtime, "status", return_value={"browser_bridge_port": 45678}),
+            patch.object(app_module.runtime, "browser_bridge_host", "127.0.0.2"),
         ):
-            bridge_health.return_value = (True, "127.0.0.1:8765 translator bridge active")
+            bridge_health.return_value = (True, "127.0.0.2:45678 translator bridge active")
             extension_health.return_value = (True, "Browser extension connected")
             model_status.return_value = {
                 "stt": {"exists": True, "path": "stt"},
                 "translation": {"exists": True, "path": "llm"},
             }
             response = self.client.get("/api/health")
+            bridge_health.assert_called_once_with("127.0.0.2", 45678)
+            extension_health.assert_called_once_with("127.0.0.2", 45678)
 
         self.assertEqual(response.status_code, 200)
         bridge_check = next(

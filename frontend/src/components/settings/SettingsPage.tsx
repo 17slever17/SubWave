@@ -14,7 +14,7 @@ import {
   savePrompts,
   resetPrompt,
 } from '../../api/client'
-import type { AppConfig, AudioDevice, Capabilities, Preset, PromptState } from '../../types'
+import type { AppConfig, AudioDevice, Capabilities, ModelCapability, Preset, PromptState } from '../../types'
 import AdvancedSettingsPanel from './AdvancedSettingsPanel'
 import { PresetComparisonDialog } from './Dialog'
 import PromptSettingsPanel from './PromptSettingsPanel'
@@ -40,6 +40,13 @@ const CONTEXT_SUBTITLE_OPTIONS = Array.from({ length: 6 }, (_, count) => ({
   badge: count === 3 ? 'Recommended' : undefined,
   recommended: count === 3,
 }))
+
+function sttModelBadge(model: ModelCapability): string | undefined {
+  if (model.ready ?? model.installed ?? false) return undefined
+  if (model.runtime_available === false) return 'Runtime missing'
+  if (model.downloadable === false) return 'Local file required'
+  return model.backend && model.backend !== 'sherpa' ? 'Download on use' : undefined
+}
 
 export default function SettingsPage() {
   const [config, setConfig] = useState<AppConfig | null>(null)
@@ -170,25 +177,45 @@ export default function SettingsPage() {
   const activePrompt = prompts?.presets[prompts.active]
   const sourceLanguage = capabilityLanguageCode(activePrompt?.source_language || draft.language, capabilities)
   const targetLanguage = capabilityLanguageCode(activePrompt?.target_language || draft.translation.target_language, capabilities)
-  const availableSttModels = capabilities?.stt_models.filter(model => (
+  const allLanguageSttModels = capabilities?.stt_models.filter(model => (
     model.languages.includes(sourceLanguage)
   )) ?? []
-  const defaultSttId = capabilities?.stt_defaults[sourceLanguage]
-  const defaultStt = availableSttModels.find(model => model.value === defaultSttId) ?? availableSttModels[0]
+  const availableSttModels = allLanguageSttModels.filter(model => model.visible !== false)
+  const providerDefaults = capabilities?.stt_defaults_by_provider?.[draft.stt.sherpa_onnx_provider]
+    ?? capabilities?.stt_defaults
+  const defaultSttId = providerDefaults?.[sourceLanguage]
+  const defaultStt = allLanguageSttModels.find(model => model.value === defaultSttId)
+    ?? availableSttModels.find(model => !model.devices?.length || model.devices.includes(draft.stt.sherpa_onnx_provider))
+    ?? availableSttModels[0]
+  const selectedSttModel = allLanguageSttModels.find(model => model.value === draft.stt.sherpa_model_id)
+  const effectiveSttModel = draft.stt.sherpa_model_id === 'auto' ? defaultStt : selectedSttModel
   const sttModelIsKnown = draft.stt.sherpa_model_id === 'auto'
     || availableSttModels.some(model => model.value === draft.stt.sherpa_model_id)
-  const standardSttModelOptions = availableSttModels.length <= 1
-    ? [{ value: 'auto', label: defaultStt?.label ?? 'No compatible ASR model' }]
-    : [
-      { value: 'auto', label: `Auto (${defaultStt?.label ?? 'recommended'})` },
-      ...availableSttModels.map(model => ({ value: model.value, label: model.label })),
-    ]
+  const standardSttModelOptions = [
+    {
+      value: 'auto',
+      label: availableSttModels.length <= 1 && defaultStt?.visible !== false
+        ? defaultStt?.label ?? 'No compatible ASR model'
+        : `Auto (${defaultStt?.label ?? 'recommended'})`,
+      badge: defaultStt ? sttModelBadge(defaultStt) : undefined,
+      searchTerms: defaultStt?.search_terms,
+    },
+    ...availableSttModels.map(model => ({
+      value: model.value,
+      label: model.label,
+      badge: sttModelBadge(model),
+      searchTerms: model.search_terms,
+    })),
+  ]
   const sttModelOptions = sttModelIsKnown
     ? standardSttModelOptions
-    : [{ value: draft.stt.sherpa_model_id, label: 'Custom', badge: draft.stt.sherpa_model_id }, ...standardSttModelOptions]
-  const sttModelValue = sttModelIsKnown && availableSttModels.length <= 1
-    ? 'auto'
-    : draft.stt.sherpa_model_id
+    : [{
+      value: draft.stt.sherpa_model_id,
+      label: selectedSttModel ? `${selectedSttModel.label} (legacy)` : 'Custom',
+      badge: selectedSttModel ? 'Legacy model' : draft.stt.sherpa_model_id,
+      searchTerms: selectedSttModel?.search_terms,
+    }, ...standardSttModelOptions]
+  const sttModelValue = draft.stt.sherpa_model_id
   const compatibleTranslationModels = capabilities?.translation_models.filter(model => (
     model.languages.includes(sourceLanguage) && model.languages.includes(targetLanguage)
   )) ?? []
@@ -209,8 +236,37 @@ export default function SettingsPage() {
       label: 'Custom',
       badge: modelFileName(draft.translation.model_path),
     }, ...standardTranslationModelOptions]
-  const standardSttDeviceOptions = capabilities?.stt_providers ?? [{ label: 'CPU (Recommended)', value: 'cpu' }]
+  const standardSttDeviceOptions = (capabilities?.stt_providers ?? [{ label: 'CPU (Recommended)', value: 'cpu' }])
+    .filter(option => !effectiveSttModel?.devices?.length || effectiveSttModel.devices.includes(option.value))
   const sttDeviceOptions = withCustomOption(standardSttDeviceOptions, draft.stt.sherpa_onnx_provider)
+  const nativeModelInfo = effectiveSttModel?.help_text
+    ?? (effectiveSttModel?.downloadable === false
+      ? `No hosted model download is available. Place a compatible local GGUF at models/${effectiveSttModel.model_file ?? '<model_file>'}, or use its documented conversion script and select that file.`
+      : effectiveSttModel?.weights_installed === false
+        ? 'Weights download on demand when this model is selected for a session.'
+        : '')
+  const nativeReadinessMessage = effectiveSttModel?.backend && effectiveSttModel.backend !== 'sherpa'
+    ? [
+      effectiveSttModel.runtime_available === false
+        ? effectiveSttModel.weights_installed
+          ? 'Model weights are present, but the native runtime DLL is missing. This model cannot start yet.'
+          : 'The native runtime DLL is missing, so this model cannot start even after its weights are downloaded.'
+        : '',
+      nativeModelInfo,
+    ].filter(Boolean).join(' ')
+    : ''
+  const translationStatus = modelStatus.split('· ').find(part => part.startsWith('LLM ')) ?? 'LLM status unavailable'
+  const displayedModelStatus = effectiveSttModel?.backend && effectiveSttModel.backend !== 'sherpa'
+    ? `STT ${effectiveSttModel.ready
+      ? 'ready'
+      : effectiveSttModel.runtime_available === false
+        ? effectiveSttModel.weights_installed
+          ? 'weights found, runtime missing'
+          : 'runtime missing'
+        : effectiveSttModel.downloadable === false
+          ? 'local model required'
+          : 'weights pending'} · ${translationStatus}`
+    : modelStatus
   const translationDeviceOptions = withCustomOption(TRANSLATION_DEVICE_OPTIONS, draft.translation.device)
   const promptPresetOptions = prompts
     ? Object.entries(prompts.presets).map(([id, preset]) => ({
@@ -228,6 +284,26 @@ export default function SettingsPage() {
       const source = capabilityLanguageCode(prompt.source_language, capabilities)
       const target = capabilityLanguageCode(prompt.target_language, capabilities)
       const allowedStt = capabilities?.stt_models.filter(model => model.languages.includes(source)) ?? []
+      const promptContextChanged = next.active !== prev.translation.prompt_preset
+        || source !== capabilityLanguageCode(prev.language, capabilities)
+      const selectedSttId = !promptContextChanged && (prev.stt.sherpa_model_id === 'auto'
+        || allowedStt.some(model => model.value === prev.stt.sherpa_model_id))
+        ? prev.stt.sherpa_model_id
+        : 'auto'
+      const providerDefaults = capabilities?.stt_defaults_by_provider?.[prev.stt.sherpa_onnx_provider]
+        ?? capabilities?.stt_defaults
+      const autoDefaultId = providerDefaults?.[source]
+      const autoModel = allowedStt.find(model => model.value === autoDefaultId)
+        ?? allowedStt.find(model => model.visible !== false
+          && (!model.devices?.length || model.devices.includes(prev.stt.sherpa_onnx_provider)))
+        ?? allowedStt.find(model => model.visible !== false)
+      const selectedSttModel = selectedSttId === 'auto'
+        ? autoModel
+        : allowedStt.find(model => model.value === selectedSttId)
+      const sttProvider = selectedSttModel?.devices?.length
+        && !selectedSttModel.devices.includes(prev.stt.sherpa_onnx_provider)
+        ? selectedSttModel.devices.includes('cpu') ? 'cpu' : selectedSttModel.devices[0]
+        : prev.stt.sherpa_onnx_provider
       const allowedTranslation = capabilities?.translation_models.filter(model => (
         model.languages.includes(source) && model.languages.includes(target)
       )) ?? []
@@ -239,10 +315,8 @@ export default function SettingsPage() {
         language: prompt.source_language || prev.language,
         stt: {
           ...prev.stt,
-          sherpa_model_id: prev.stt.sherpa_model_id === 'auto'
-            || allowedStt.some(model => model.value === prev.stt.sherpa_model_id)
-            ? prev.stt.sherpa_model_id
-            : 'auto',
+          sherpa_model_id: selectedSttId,
+          sherpa_onnx_provider: sttProvider,
         },
         translation: {
           ...prev.translation,
@@ -260,7 +334,7 @@ export default function SettingsPage() {
         <div className="section-head">
           <div>
             <h1>Settings</h1>
-            <p>{modelStatus || 'Model status will appear after load'}</p>
+            <p>{displayedModelStatus || 'Model status will appear after load'}</p>
           </div>
         </div>
 
@@ -412,9 +486,32 @@ export default function SettingsPage() {
                 className="performance-third"
                 value={sttModelValue}
                 options={sttModelOptions}
-                disabled={availableSttModels.length <= 1 && sttModelIsKnown}
-                onChange={value => update({ stt: { ...draft.stt, sherpa_model_id: value } })}
+                disabled={availableSttModels.length <= 1
+                  && defaultStt?.visible !== false
+                  && sttModelIsKnown
+                  && draft.stt.sherpa_model_id === 'auto'}
+                searchable
+                searchPlaceholder="Search ASR model..."
+                onChange={value => {
+                  const chosen = value === 'auto'
+                    ? defaultStt
+                    : allLanguageSttModels.find(model => model.value === value)
+                  const device = chosen?.devices?.length
+                    && !chosen.devices.includes(draft.stt.sherpa_onnx_provider)
+                    ? 'cpu'
+                    : draft.stt.sherpa_onnx_provider
+                  update({
+                    stt: {
+                      ...draft.stt,
+                      sherpa_model_id: value,
+                      sherpa_onnx_provider: device,
+                    },
+                  })
+                }}
               />
+              {nativeReadinessMessage && (
+                <p className="field-help span-3" role="status">{nativeReadinessMessage}</p>
+              )}
 
               <SelectField
                 label="ASR device"
@@ -447,6 +544,7 @@ export default function SettingsPage() {
 
       <PromptSettingsPanel
         prompts={prompts}
+        modelPath={draft.translation.model_path}
         onChange={syncPromptState}
         onSave={savePromptState}
         onReset={resetPromptState}
