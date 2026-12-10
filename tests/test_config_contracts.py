@@ -46,17 +46,14 @@ class ConfigSchemaContractTests(unittest.TestCase):
             other = "  unrelated-model  "
             self.assertEqual(service.patch({"stt": {"sherpa_model_id": other}})["stt"]["sherpa_model_id"], other)
 
-    def test_current_and_reset_yaml_match_runtime_schema(self):
+    def test_factory_and_first_run_yaml_match_runtime_schema(self):
         expected = nested_keys(asdict(Config()))
-        for filename in ("config.yaml", "config.reset.yaml"):
-            loaded = yaml.safe_load(
-                (ROOT / "configs" / filename).read_text(encoding="utf-8")
-            )
-            self.assertEqual(
-                nested_keys(loaded),
-                expected,
-                f"{filename} drifted from configs/settings.py",
-            )
+        factory = ROOT / "configs" / "config.reset.yaml"
+        self.assertEqual(nested_keys(yaml.safe_load(factory.read_text(encoding="utf-8"))), expected)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "config.yaml"
+            ConfigService(path, factory).ensure_current_config()
+            self.assertEqual(nested_keys(yaml.safe_load(path.read_text(encoding="utf-8"))), expected)
 
     def test_all_mtp_fields_survive_service_and_runtime_round_trip(self):
         with tempfile.TemporaryDirectory() as temp_dir:
