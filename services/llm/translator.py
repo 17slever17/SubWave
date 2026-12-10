@@ -142,8 +142,7 @@ class LLMTranslator:
             warmup_backend = (
                 "Vulkan" if self.runtime_backend == "vulkan" else
                 "CUDA" if self.runtime_backend == "cuda"
-                and self.device.strip().lower() in {"gpu", "cuda", "vulkan"}
-                and draft_path is not None else None
+                and self.device.strip().lower() in {"gpu", "cuda", "vulkan"} else None
             )
             if warmup_backend:
                 try:

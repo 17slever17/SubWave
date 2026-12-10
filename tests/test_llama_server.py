@@ -467,7 +467,7 @@ class TranslatorBackendTests(unittest.TestCase):
 
             server_class.return_value.create_chat_completion.assert_not_called()
 
-    def test_cuda_runtime_skips_vulkan_warmup(self):
+    def test_standard_cuda_runtime_warms_before_ready(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
             bin_dir = Path(temporary_dir)
             server_path = bin_dir / "llama-server.exe"
@@ -483,13 +483,25 @@ class TranslatorBackendTests(unittest.TestCase):
                     "services.llm.translator.should_use_translation_mtp",
                     return_value=False,
                 ),
+                self.assertLogs("services.llm.translator", level="INFO") as logs,
             ):
                 server_class.resolve_server_path.return_value = server_path
+                def complete_warmup(**kwargs):
+                    self.assertFalse(any("Translator model loaded" in line for line in logs.output))
+                    self.assertEqual(kwargs["timeout"], 180.0)
+                    self.assertEqual(kwargs["max_tokens"], 8)
+                    return {"choices": [{"message": {"content": "warmup"}}]}
+
+                server_class.return_value.create_chat_completion.side_effect = complete_warmup
                 translator = LLMTranslator(self._create_config(server_path, model_path))
 
             self.assertEqual(translator.runtime_backend, "cuda")
             self.assertEqual(server_class.call_args.kwargs["device"], "gpu")
-            server_class.return_value.create_chat_completion.assert_not_called()
+            server_class.return_value.create_chat_completion.assert_called_once()
+            self.assertEqual(
+                server_class.return_value.create_chat_completion.call_args.kwargs["messages"],
+                translator._build_messages("これは翻訳ランタイムの初期化確認です。"),
+            )
 
 
 if __name__ == "__main__":
