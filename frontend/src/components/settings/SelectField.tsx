@@ -22,6 +22,7 @@ type Props = {
 export default function SelectField({ label, value, options, onChange, searchable = false, searchPlaceholder = 'Search...', className = '', disabled = false }: Props) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
+  const [menuMounted, setMenuMounted] = useState(false)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const selected = useMemo(() => options.find(option => option.value === value) ?? options[0], [options, value])
   const filteredOptions = useMemo(() => {
@@ -43,6 +44,16 @@ export default function SelectField({ label, value, options, onChange, searchabl
       window.setTimeout(() => searchInputRef.current?.focus(), 0)
     }
   }, [open, searchable])
+
+  useEffect(() => {
+    if (open) {
+      if (!menuMounted) setMenuMounted(true)
+      return
+    }
+    if (!menuMounted) return
+    const timer = window.setTimeout(() => setMenuMounted(false), 220)
+    return () => window.clearTimeout(timer)
+  }, [open, menuMounted])
 
   return (
     <label className={`field select-field ${disabled ? 'disabled' : ''} ${className}`}>
@@ -77,6 +88,7 @@ export default function SelectField({ label, value, options, onChange, searchabl
             title={selected?.label}
             aria-label={`${label}: ${selected?.label ?? 'Select'}`}
             disabled={disabled}
+            aria-expanded={open}
             onClick={() => setOpen(prev => !prev)}
           >
             <span>{selected?.label ?? 'Select...'}</span>
@@ -85,8 +97,8 @@ export default function SelectField({ label, value, options, onChange, searchabl
           </button>
         )}
 
-        {open && (
-          <div className="select-menu" role="listbox">
+        {(open || menuMounted) && (
+          <div className="select-menu" role="listbox" aria-hidden={!open} inert={!open}>
             {filteredOptions.map(option => (
               <button
                 key={option.value}

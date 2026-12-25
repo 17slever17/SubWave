@@ -22,6 +22,16 @@ type SectionId = (typeof SECTIONS)[number]['id']
 type ConfigValue = null | boolean | number | string | ConfigValue[] | { [key: string]: ConfigValue }
 
 export default function AdvancedSettingsPanel({ config, showEditor, onConfigChange }: Props) {
+  const [editorMounted, setEditorMounted] = useState(showEditor)
+  useEffect(() => {
+    if (showEditor) {
+      if (!editorMounted) setEditorMounted(true)
+      return
+    }
+    if (!editorMounted) return
+    const timer = window.setTimeout(() => setEditorMounted(false), 280)
+    return () => window.clearTimeout(timer)
+  }, [showEditor, editorMounted])
   const [activeSection, setActiveSection] = useState<SectionId>('audio')
   const [sectionDraft, setSectionDraft] = useState<ConfigValue>(config.audio as ConfigValue)
   const [health, setHealth] = useState<HealthCheck[]>([])
@@ -83,7 +93,7 @@ export default function AdvancedSettingsPanel({ config, showEditor, onConfigChan
 
   return (
     <div className="advanced-stack">
-      {showEditor && <div className="panel subpanel advanced-config-panel">
+      {(showEditor || editorMounted) && <div className="advanced-disclosure" data-open={showEditor} aria-hidden={!showEditor} inert={!showEditor}><div className="advanced-disclosure-inner"><div className="panel subpanel advanced-config-panel">
         <div className="section-head compact advanced-head">
           <div>
             <h2>Advanced config</h2>
@@ -115,7 +125,7 @@ export default function AdvancedSettingsPanel({ config, showEditor, onConfigChan
           <button className="btn primary" onClick={saveSection}>Save {activeLabel}</button>
           <button className="btn danger" onClick={() => setResetDialogOpen(true)}>Reset {activeLabel}</button>
         </div>
-      </div>}
+      </div></div></div>}
 
       <div className="panel subpanel">
         <div className="section-head compact health-head">

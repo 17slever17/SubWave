@@ -226,7 +226,7 @@ export default function SettingsPage() {
     value: sameModelFile(model.value, draft.translation.model_path)
       ? draft.translation.model_path
       : model.value,
-    label: model.label,
+    label: model.label === 'Translate PLaMo 3 Sub 0.8B Q4' ? `${model.label} (much faster)` : model.label,
     recommended: model.recommended,
   }))
   const translationModelOptions = translationModelIsKnown

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import ControlPage from './components/control/ControlPage'
+import SupernovaAtmosphere from './components/appearance/SupernovaAtmosphere'
 import SettingsPage from './components/settings/SettingsPage'
 import { createStatusSocket, getStatus } from './api/client'
 import type { RuntimeStatus } from './types'
@@ -57,19 +58,19 @@ export default function App() {
   }
 
   return (
-    <div className="app-shell">
-      <div className="ambient-grid" />
+    <div className="app-shell" data-page={tab}>
+      <SupernovaAtmosphere page={tab} />
       <header className="topbar">
         <div className="brand">
-          <div className="brand-kicker">local stream</div>
-          <div className="brand-title">Realtime Translator</div>
+          <span className="brand-title">SubWave</span>
+          <span className="brand-subtitle">REALTIME TRANSLATOR</span>
         </div>
 
-        <nav className="tabs" aria-label="Main navigation">
-          <button className={`tab ${tab === 'control' ? 'active' : ''}`} onClick={() => navigate('control')}>
+        <nav className="tabs" data-current={tab} aria-label="Main navigation">
+          <button className={`tab ${tab === 'control' ? 'active' : ''}`} aria-current={tab === 'control' ? 'page' : undefined} onClick={() => navigate('control')}>
             Control
           </button>
-          <button className={`tab ${tab === 'settings' ? 'active' : ''}`} onClick={() => navigate('settings')}>
+          <button className={`tab ${tab === 'settings' ? 'active' : ''}`} aria-current={tab === 'settings' ? 'page' : undefined} onClick={() => navigate('settings')}>
             Settings
           </button>
         </nav>
