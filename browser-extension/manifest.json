@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Realtime Translator",
-  "version": "0.2.9",
+  "version": "0.3.0",
   "description": "Capture tab audio and display local realtime translations.",
   "minimum_chrome_version": "127",
   "icons": {
